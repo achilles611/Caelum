@@ -1,0 +1,51 @@
+assistant:
+  name: "Atlas Assistant"
+  mode: "offline"
+  wake_word: "atlas"
+
+devices:
+  main_pc:
+    role: "control-node"
+    os: "windows"
+    has_speakers: true
+    has_microphone: true
+    cameras:
+      - "4k-webcam"
+  raspberry_pi:
+    role: "vision-node"
+    os: "raspberry-pi-os"
+    cameras:
+      - "pi-camera"
+  laptop:
+    role: "mobile-console"
+    os: "unknown"
+
+storage:
+  external_drives:
+    - label: "drive-1"
+      purpose: "models-and-vector-store"
+    - label: "drive-2"
+      purpose: "backups-recordings-project-archive"
+
+projects:
+  roots:
+    - "C:/Users/atlas/Documents"
+  focus_areas:
+    - "software"
+    - "hardware"
+    - "research"
+
+services:
+  llm_runtime: "ollama"
+  ollama:
+    base_url: "http://127.0.0.1:11434"
+    model: "llama3.2:3b"
+    timeout_seconds: 60
+  speech_to_text: "placeholder"
+  text_to_speech: "piper"
+  piper:
+    executable_path: "C:/Tools/piper/piper.exe"
+    model_path: "C:/Tools/piper/models/en_US-lessac-medium.onnx"
+    config_path: "C:/Tools/piper/models/en_US-lessac-medium.onnx.json"
+    output_dir: "C:/Users/atlas/Documents/AIPROj/data/audio"
+  vision_capture: "placeholder"
