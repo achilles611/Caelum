@@ -1,7 +1,8 @@
 assistant:
-  name: "Atlas Assistant"
+  name: "Caelum"
   mode: "offline"
   wake_word: "atlas"
+  personality_path: "caelum personality.rtf"
 
 devices:
   main_pc:
@@ -39,7 +40,7 @@ services:
   llm_runtime: "ollama"
   ollama:
     base_url: "http://127.0.0.1:11434"
-    model: "llama3.2:3b"
+    model: "gpt-oss:20b"
     timeout_seconds: 60
   speech_to_text: "placeholder"
   text_to_speech: "piper"

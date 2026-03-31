@@ -45,6 +45,7 @@ Copy-Item config\assistant.example.yaml config\assistant.yaml
 python -m src.hup_local.main
 python -m src.hup_local.main --ask "Help me organize my current projects"
 python -m src.hup_local.main --speak "System online. Ready to help."
+python -m src.hup_local.main --ask "What should I work on next?" --speak-response
 ```
 
 ## Ollama Setup
@@ -61,7 +62,7 @@ If Ollama is already installed as a background app, you may only need the `pull`
 The default config points to:
 
 - Base URL: `http://127.0.0.1:11434`
-- Model: `llama3.2:3b`
+- Model: `gpt-oss:20b`
 
 You can change both in [assistant.example.yaml](C:\Users\atlas\Documents\AIPROj\config\assistant.example.yaml).
 
@@ -80,6 +81,26 @@ python -m src.hup_local.main --speak "System online. Ready to help."
 ```
 
 Generated audio is written to the configured output directory before playback.
+
+## Combined Local Assistant Flow
+
+Once Ollama and Piper are both working, you can run a simple local ask-and-speak loop:
+
+```powershell
+python -m src.hup_local.main --ask "What should I focus on today?" --speak-response
+```
+
+That sends the prompt to Ollama, prints the reply, and speaks the same reply through Piper.
+
+## Personality
+
+Caelum's working personality is loaded from the file configured at `assistant.personality_path`.
+
+By default this points to:
+
+- `caelum personality.rtf`
+
+You can keep editing that file and the assistant will use the updated personality the next time it runs.
 
 ## Next Milestones
 

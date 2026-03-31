@@ -22,6 +22,11 @@ class AssistantConfig:
         return str(assistant.get("mode", "offline"))
 
     @property
+    def personality_path(self) -> str:
+        assistant = self.raw.get("assistant", {})
+        return str(assistant.get("personality_path", "caelum personality.rtf"))
+
+    @property
     def ollama_base_url(self) -> str:
         services = self.raw.get("services", {})
         ollama = services.get("ollama", {})
