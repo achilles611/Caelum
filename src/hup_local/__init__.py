@@ -1,1 +1,0 @@
-"""Offline assistant starter package."""

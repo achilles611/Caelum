@@ -8,6 +8,7 @@ class VoiceService:
         return [
             "wake-word detection",
             "speech-to-text",
+            "whisper.cpp push-to-talk input",
             "text-to-speech",
             "speaker routing",
             "piper local voice output",

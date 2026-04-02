@@ -1,4 +1,4 @@
-# Offline Project Assistant
+# Caelum
 
 This repository is a starter kit for building a private, offline-first AI assistant on your own hardware.
 
@@ -21,8 +21,9 @@ The initial design assumes:
 ## What It Does Not Do Yet
 
 - Capture from your webcam or Pi camera
-- Perform speech-to-text or text-to-speech
 - Sync files across machines
+- Run as a persistent background assistant service
+- Support wake-word activation
 
 Those are the next implementation steps after the foundation is in place.
 
@@ -33,7 +34,7 @@ Those are the next implementation steps after the foundation is in place.
 3. Shared storage and backups on your external drives
 4. Optional lightweight dashboard or remote console on your laptop
 
-More detail is in [docs/architecture.md](C:\Users\atlas\Documents\AIPROj\docs\architecture.md).
+More detail is in [docs/architecture.md](docs/architecture.md).
 
 ## Quick Start
 
@@ -42,10 +43,38 @@ python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 Copy-Item config\assistant.example.yaml config\assistant.yaml
-python -m src.hup_local.main
-python -m src.hup_local.main --ask "Help me organize my current projects"
-python -m src.hup_local.main --speak "System online. Ready to help."
-python -m src.hup_local.main --ask "What should I work on next?" --speak-response
+python -m src.caelum.main
+python -m src.caelum.main --ask "Help me organize my current projects"
+python -m src.caelum.main --ask "Go deep on this topic" --verbose
+python -m src.caelum.main --ask-project "What does this codebase still need?"
+python -m src.caelum.main --speak "System online. Ready to help."
+python -m src.caelum.main --ask "What should I work on next?" --speak-response
+python -m src.caelum.main --index-projects
+python -m src.caelum.main --search-projects "ollama timeout"
+python -m src.caelum.main --list-audio-devices
+python -m src.caelum.main --listen
+python -m src.caelum.main --talk
+python -m src.caelum.main --chat-live
+python -m src.caelum.main --chat-live --speak-response
+python -m src.caelum.main --talk-live
+python -m src.caelum.main --record-voice-training
+python -m src.caelum.main --analyze-voice-training
+python -m src.caelum.main --capture-task "Wire in webcam later"
+python -m src.caelum.main --show-inbox
+python -m src.caelum.main --show-memory
+```
+
+You can also launch Caelum from PowerShell without changing directories:
+
+```powershell
+caelum --talk-live
+caelum --ask "Help me plan my next build step"
+caelum --verbose --ask "Go deep on this"
+caelum --symbolic --ask "Speak symbolically about balance"
+caelum --chat-live --speak-response
+caelum --show-memory
+caelum --record-voice-training
+caelum --analyze-voice-training
 ```
 
 ## Ollama Setup
@@ -63,8 +92,43 @@ The default config points to:
 
 - Base URL: `http://127.0.0.1:11434`
 - Model: `gpt-oss:20b`
+- Voice Model: `llama3.2:3b`
+- Fallback Model: `llama3.2:3b`
 
-You can change both in [assistant.example.yaml](C:\Users\atlas\Documents\AIPROj\config\assistant.example.yaml).
+You can change both in [assistant.example.yaml](config/assistant.example.yaml).
+
+## Behavior Modes
+
+Caelum now defaults to concise, grounded replies unless you explicitly ask for more.
+
+Runtime switches:
+
+```powershell
+python -m src.caelum.main --verbose --ask "Go deep on this topic"
+python -m src.caelum.main --symbolic --ask "Speak symbolically about this"
+caelum --verbose --chat-live
+caelum --symbolic --chat-live
+```
+
+Prompt triggers:
+
+- `go deep`
+- `--verbose`
+- `speak symbolically`
+- `enter oracle mode`
+- `do not make this about me`
+- `do not relate this to me`
+- `explain simply`
+
+Behavior defaults:
+
+- concise answers unless depth is requested
+- reduced personalization unless it is relevant
+- concrete language unless symbolic mode is requested
+- stricter obedience to user count and scope constraints
+- short clarification questions instead of broad speculative guesses when intent is unclear
+
+The behavior layer is tuned through the top-level `behavior:` block in [config/assistant.example.yaml](config/assistant.example.yaml). The current defaults keep normal replies shorter and more grounded, while `--verbose` and symbolic triggers allow deliberate expansion.
 
 ## Piper Setup
 
@@ -73,24 +137,161 @@ Install Piper, download a voice model, and point the config to the local files:
 - `services.piper.executable_path`
 - `services.piper.model_path`
 - `services.piper.config_path`
+- `services.piper.style`
+- `services.piper.length_scale`
+- `services.piper.noise_scale`
+- `services.piper.noise_w_scale`
+- `services.piper.sentence_silence`
 
 Then test speech:
 
 ```powershell
-python -m src.hup_local.main --speak "System online. Ready to help."
+python -m src.caelum.main --speak "System online. Ready to help."
 ```
 
 Generated audio is written to the configured output directory before playback.
+
+The live config now uses the `en_US-libritts_r-medium` Piper voice with speaker `180`. It also supports named voice styles such as `native`, `calm`, `conversational`, and `deliberate`.
+
+Useful commands:
+
+```powershell
+caelum --list-voice-styles
+caelum --audition-voice-styles
+caelum --voice-style calm --speak "Let's focus on the next step."
+caelum --voice-style deliberate --talk-live
+```
+
+The current default style is `native`, which uses these `libritts_r` defaults:
+
+- `length_scale: 1.0`
+- `noise_scale: 0.333`
+- `noise_w_scale: 0.333`
+- `sentence_silence: 0.20`
+
+Those values stay close to the selected `libritts_r` voice while keeping a small pause between sentences.
 
 ## Combined Local Assistant Flow
 
 Once Ollama and Piper are both working, you can run a simple local ask-and-speak loop:
 
 ```powershell
-python -m src.hup_local.main --ask "What should I focus on today?" --speak-response
+python -m src.caelum.main --ask "What should I focus on today?" --speak-response
 ```
 
 That sends the prompt to Ollama, prints the reply, and speaks the same reply through Piper.
+
+For faster voice interactions, the talk loop uses the configured voice model rather than the heavier primary model.
+
+## Voice Input
+
+Caelum now supports offline push-to-talk speech input using `whisper.cpp`.
+
+Useful commands:
+
+```powershell
+python -m src.caelum.main --list-audio-devices
+python -m src.caelum.main --listen
+python -m src.caelum.main --talk
+python -m src.caelum.main --chat-live
+python -m src.caelum.main --talk-live
+```
+
+`--listen` records one microphone turn and prints the transcript.
+
+`--talk` records one microphone turn, sends it to Ollama, prints the reply, and speaks the reply through Piper.
+
+`--chat-live` keeps an ongoing text conversation open until you type `/bye`.
+
+`--chat-live --speak-response` keeps the typed conversation open and speaks each assistant reply through Piper.
+
+`--talk-live` keeps an ongoing push-to-talk voice conversation open until you say `goodbye Caelum`, `exit`, or stop the program.
+
+The current default `whisper.cpp` runtime and model paths are configured in:
+
+- `config/assistant.yaml`
+
+The current live config uses:
+
+- `tools/whisper.cpp/Release/whisper-cli.exe`
+- `data/whisper.cpp/ggml-base.en.bin`
+
+Caelum records microphone audio to a temporary WAV, passes it to `whisper-cli`, and uses the transcript for the assistant reply.
+
+The live config also supports `whisper_cpp.initial_prompt` and `whisper_cpp.corrections`, which are useful for assistant-name recovery and other likely transcription fixes. The current config biases recognition toward `Caelum`, `Joseph`, and `Shy`, and rewrites common assistant-name mishears such as `Caleb` and `Kayla` back to `Caelum`.
+
+It also supports `whisper_cpp.generated_corrections_path`, which lets Caelum load extra corrections generated from your own recorded voice samples.
+
+For ambiguous domain words, the live config also supports `whisper_cpp.contextual_confusions`. These rules are intentionally narrow: they score only a small token window around an ambiguous word, require a minimum score, require a winning margin, and log each contextual rewrite so you can audit what changed.
+
+## Voice Training
+
+Caelum can record your voice saying important names and phrases, then analyze the recordings to build a correction map from what Whisper hears to what you actually meant.
+
+Useful commands:
+
+```powershell
+python -m src.caelum.main --record-voice-training
+python -m src.caelum.main --analyze-voice-training
+caelum --record-voice-training
+caelum --analyze-voice-training
+```
+
+The guided recorder captures a small built-in phrase set around:
+
+- `Caelum`
+- `Hey Caelum`
+- `Caelum help me`
+- `goodbye Caelum`
+- `Joseph`
+- `Shy`
+- `Joseph and Shy`
+
+By default it records three takes of each phrase. You can change that with:
+
+```powershell
+caelum --record-voice-training --voice-training-takes 5
+```
+
+Recorded samples and analysis artifacts are stored in:
+
+- `data/voice_training/samples`
+- `data/voice_training/manifest.json`
+- `data/voice_training/analysis_report.json`
+- `data/voice_training/generated_corrections.yaml`
+
+After you run `--analyze-voice-training`, future Caelum runs automatically load the generated corrections file.
+
+## Project Index
+
+Caelum can build a lightweight local index of your project files and use it to answer questions with local context.
+
+Useful commands:
+
+```powershell
+python -m src.caelum.main --index-projects
+python -m src.caelum.main --search-projects "voice input"
+python -m src.caelum.main --ask-project "How is speech input currently implemented?"
+```
+
+The current live config scopes project roots to the Caelum workspace so indexing stays fast and focused.
+
+## Productivity Capture
+
+Caelum includes a simple local inbox for notes and tasks:
+
+```powershell
+python -m src.caelum.main --capture-note "Remember to test the webcam later"
+python -m src.caelum.main --capture-task "Tune wake word after speech-to-text is stable"
+python -m src.caelum.main --show-inbox
+```
+
+Caelum also keeps a plain-text memory log you can inspect directly:
+
+```powershell
+python -m src.caelum.main --show-memory
+caelum --show-memory
+```
 
 ## Personality
 
@@ -102,14 +303,34 @@ By default this points to:
 
 You can keep editing that file and the assistant will use the updated personality the next time it runs.
 
+Caelum can also load a persistent user knowledge note from `assistant.user_context_path`.
+
+The live config now points this at:
+
+- `JosephandShy.rtf`
+
+The live config also sets `assistant.primary_user_name` to `Joseph`, so Caelum treats Joseph as the main user while still using the note for shared background about Joseph and Shy.
+
+## Core Boundaries
+
+Caelum also has built-in operating boundaries in the core system prompt. These are hardwired in code rather than delegated to the personality note.
+
+- No peer-agent initiation
+- No self-modification requests
+- Ambiguity escalates only to Joseph
+- No orchestration by default
+- Non-action over speculative action
+
+In practice, this means Caelum should stay local, avoid recruiting other agents or operators, avoid suggesting changes to her own core behavior unless Joseph explicitly asks, and prefer asking, pausing, or stating uncertainty over taking speculative initiative.
+
 ## Next Milestones
 
-1. Connect a local LLM runtime such as Ollama or llama.cpp
-2. Add Whisper-based speech-to-text for offline voice input
-3. Add Whisper-based speech-to-text so voice input matches the new Piper voice output
+1. Validate the live headset voice loop end to end
+2. Expand project indexing into richer retrieval and long-term memory
+3. Add a persistent desktop or tray mode for background use
 4. Add OpenCV capture for the 4K webcam
 5. Add a small Pi-side camera publisher for the Raspberry Pi stream
-6. Add a project dashboard and task memory layer
+6. Add a project dashboard and deeper task workflow layer
 
 ## Notes On Privacy
 

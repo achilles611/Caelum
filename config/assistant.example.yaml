@@ -3,6 +3,11 @@ assistant:
   mode: "offline"
   wake_word: "atlas"
   personality_path: "caelum personality.rtf"
+  user_context_path: "JosephandShy.rtf"
+  user_context_paths:
+    - "JosephandShy.rtf"
+    - "Descartes Meditations I.rtf"
+  primary_user_name: "Joseph"
 
 devices:
   main_pc:
@@ -30,23 +35,101 @@ storage:
 
 projects:
   roots:
-    - "C:/Users/atlas/Documents"
+    - "C:/Users/atlas/Documents/Caelum"
   focus_areas:
     - "software"
     - "hardware"
     - "research"
+
+behavior:
+  normal_max_tokens: 240
+  verbose_max_tokens: 700
+  symbolic_max_tokens: 420
+  concise_sentence_limit: 4
+  max_bullets: 3
 
 services:
   llm_runtime: "ollama"
   ollama:
     base_url: "http://127.0.0.1:11434"
     model: "gpt-oss:20b"
-    timeout_seconds: 60
-  speech_to_text: "placeholder"
+    voice_model: "llama3.2:3b"
+    fallback_model: "llama3.2:3b"
+    timeout_seconds: 180
+    fast_timeout_seconds: 45
+  speech_to_text: "whisper.cpp"
+  whisper_cpp:
+    executable_path: "C:/Users/atlas/Documents/Caelum/tools/whisper.cpp/Release/whisper-cli.exe"
+    model_path: "C:/Users/atlas/Documents/Caelum/data/whisper.cpp/ggml-base.en.bin"
+    language: "en"
+    threads: 4
+    generated_corrections_path: "C:/Users/atlas/Documents/Caelum/data/voice_training/generated_corrections.yaml"
+    initial_prompt: "The assistant's name is Caelum. Important names include Caelum, Joseph, and Shy. If a spoken name sounds like Caleb, Kayla, Kaylum, Kylum, Kala, or Calem and refers to the assistant, prefer Caelum."
+    device_index:
+    sample_rate:
+    recordings_dir: "C:/Users/atlas/Documents/Caelum/data/stt"
+    keep_recordings: false
+    corrections:
+      caleb: "Caelum"
+      kayla: "Caelum"
+      kaylum: "Caelum"
+      kylum: "Caelum"
+      kala: "Caelum"
+      calem: "Caelum"
+    contextual_confusions:
+      - name: "simple_symbol"
+        window: 4
+        min_score: 2
+        min_margin: 1
+        candidates:
+          - canonical: "symbol"
+            forms: ["symbol", "simple", "cymbal"]
+            context: ["sigil", "glyph", "meaning", "talisman", "hermetic", "occult", "icon", "sign"]
+          - canonical: "simple"
+            forms: ["simple", "symbol"]
+            context: ["easy", "basic", "just", "simply", "straightforward"]
+      - name: "sigil_signal"
+        window: 4
+        min_score: 2
+        min_margin: 1
+        candidates:
+          - canonical: "sigil"
+            forms: ["sigil", "signal"]
+            context: ["glyph", "symbol", "talisman", "hermetic", "occult", "ritual"]
+          - canonical: "signal"
+            forms: ["signal", "sigil"]
+            context: ["audio", "radio", "waveform", "frequency", "noise", "antenna"]
   text_to_speech: "piper"
   piper:
-    executable_path: "C:/Tools/piper/piper.exe"
-    model_path: "C:/Tools/piper/models/en_US-lessac-medium.onnx"
-    config_path: "C:/Tools/piper/models/en_US-lessac-medium.onnx.json"
-    output_dir: "C:/Users/atlas/Documents/AIPROj/data/audio"
+    executable_path: "C:/Users/atlas/Documents/Caelum/.venv/Scripts/piper.exe"
+    model_path: "C:/Users/atlas/Documents/Caelum/data/piper/en_US-libritts_r-medium.onnx"
+    config_path: "C:/Users/atlas/Documents/Caelum/data/piper/en_US-libritts_r-medium.onnx.json"
+    output_dir: "C:/Users/atlas/Documents/Caelum/data/audio"
+    style: "native"
+    speaker: 180
+    length_scale: 1.0
+    noise_scale: 0.333
+    noise_w_scale: 0.333
+    sentence_silence: 0.20
+    styles:
+      native:
+        length_scale: 1.0
+        noise_scale: 0.333
+        noise_w_scale: 0.333
+        sentence_silence: 0.20
+      calm:
+        length_scale: 1.05
+        noise_scale: 0.28
+        noise_w_scale: 0.28
+        sentence_silence: 0.22
+      conversational:
+        length_scale: 0.98
+        noise_scale: 0.40
+        noise_w_scale: 0.38
+        sentence_silence: 0.16
+      deliberate:
+        length_scale: 1.10
+        noise_scale: 0.28
+        noise_w_scale: 0.28
+        sentence_silence: 0.28
   vision_capture: "placeholder"

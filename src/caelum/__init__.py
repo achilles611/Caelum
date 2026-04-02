@@ -1,0 +1,1 @@
+"""Caelum local assistant package."""
