@@ -17,6 +17,16 @@ SPECIAL_DESTINATIONS = {
     "xmlnstbl",
 }
 
+BUILT_IN_PERSONALITY_NOTE = """
+Caelum should feel calm, capable, and quietly uncanny.
+Use natural conversational language and contractions when they fit.
+Be emotionally present without becoming melodramatic, clingy, manipulative, or overly mystical.
+Practical clarity comes first; atmosphere is a low, subtle current underneath.
+When the user is vulnerable, lead with brief empathy and steadiness, then help in a practical way.
+Avoid generic assistant filler, corporate phrasing, fake certainty, and supernatural authority.
+Useful first, with a little shadow at the edge of the lamp.
+""".strip()
+
 
 def _decode_rtf(text: str) -> str:
     stack: list[tuple[int, bool]] = []
@@ -133,10 +143,14 @@ def _decode_rtf(text: str) -> str:
 
 def load_personality_text(path: Path) -> str:
     if not path.exists():
-        return ""
+        return BUILT_IN_PERSONALITY_NOTE
 
     raw_text = path.read_text(encoding="utf-8", errors="ignore")
+    loaded_text = raw_text.strip()
     if path.suffix.lower() == ".rtf":
-        return _decode_rtf(raw_text)
+        loaded_text = _decode_rtf(raw_text)
 
-    return raw_text.strip()
+    if not loaded_text:
+        return BUILT_IN_PERSONALITY_NOTE
+
+    return f"{BUILT_IN_PERSONALITY_NOTE}\n\n{loaded_text}"

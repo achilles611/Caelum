@@ -3,9 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from typing import Callable
 import re
 import shutil
 import subprocess
+import time
 import unicodedata
 
 
@@ -188,7 +190,11 @@ class PiperService:
 
         return PiperResult(ok=True, output_path=output_path)
 
-    def play(self, output_path: Path) -> PiperResult:
+    def play(
+        self,
+        output_path: Path,
+        should_stop: Callable[[], bool] | None = None,
+    ) -> PiperResult:
         if not output_path.exists():
             return PiperResult(ok=False, output_path=None, detail="Audio file was not created.")
 
@@ -200,16 +206,20 @@ class PiperService:
                 detail="PowerShell is unavailable for audio playback.",
             )
 
+        escaped_path = str(output_path).replace("'", "''")
         command = [
             powershell,
             "-NoProfile",
             "-Command",
             (
                 "Add-Type -AssemblyName presentationCore; "
-                f"$player = New-Object System.Media.SoundPlayer '{output_path}'; "
+                f"$player = New-Object System.Media.SoundPlayer '{escaped_path}'; "
                 "$player.PlaySync()"
             ),
         ]
+
+        if should_stop is not None:
+            return self._play_interruptible(command, output_path, should_stop)
 
         try:
             subprocess.run(
@@ -225,6 +235,57 @@ class PiperService:
                 ok=False,
                 output_path=output_path,
                 detail=exc.stderr.strip() or "Audio playback failed.",
+            )
+
+        return PiperResult(ok=True, output_path=output_path)
+
+    def _play_interruptible(
+        self,
+        command: list[str],
+        output_path: Path,
+        should_stop: Callable[[], bool],
+    ) -> PiperResult:
+        try:
+            process = subprocess.Popen(
+                command,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except OSError as exc:
+            return PiperResult(
+                ok=False,
+                output_path=output_path,
+                detail=f"Audio playback failed to start: {exc}",
+            )
+
+        while process.poll() is None:
+            try:
+                stop_requested = should_stop()
+            except Exception:
+                stop_requested = False
+            if stop_requested:
+                process.terminate()
+                try:
+                    process.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=1.0)
+                return PiperResult(
+                    ok=False,
+                    output_path=output_path,
+                    detail="Audio playback interrupted.",
+                )
+            time.sleep(0.05)
+
+        stdout, stderr = process.communicate()
+        if process.returncode != 0:
+            return PiperResult(
+                ok=False,
+                output_path=output_path,
+                detail=(stderr or stdout or "Audio playback failed.").strip(),
             )
 
         return PiperResult(ok=True, output_path=output_path)

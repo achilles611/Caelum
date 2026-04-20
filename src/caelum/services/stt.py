@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from array import array
 from dataclasses import dataclass, field
 from pathlib import Path
 from queue import Empty, Queue
@@ -9,6 +10,7 @@ import subprocess
 import threading
 import time
 import wave
+from typing import Callable
 
 import sounddevice as sd
 
@@ -20,6 +22,15 @@ class SpeechResult:
     detail: str = ""
     raw_text: str = ""
     rewrite_log: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class VadSettings:
+    speech_threshold: float = 0.018
+    silence_duration_sec: float = 0.8
+    min_speech_sec: float = 0.45
+    max_segment_sec: float = 12.0
+    blocksize: int = 4000
 
 
 @dataclass(frozen=True)
@@ -93,7 +104,12 @@ class WhisperCppSpeechService:
             )
         return lines
 
-    def transcribe_push_to_talk(self) -> SpeechResult:
+    def transcribe_push_to_talk(
+        self,
+        recording_state_callback: Callable[[bool], None] | None = None,
+        audio_chunk_callback: Callable[[bytes], None] | None = None,
+        transcribing_state_callback: Callable[[bool], None] | None = None,
+    ) -> SpeechResult:
         if not self.is_available():
             return SpeechResult(
                 ok=False,
@@ -105,20 +121,177 @@ class WhisperCppSpeechService:
         wav_path = self.recordings_dir / "whisper_input.wav"
 
         try:
-            self.record_push_to_talk(wav_path)
+            self.record_push_to_talk(
+                wav_path,
+                recording_state_callback=recording_state_callback,
+                audio_chunk_callback=audio_chunk_callback,
+            )
+            self._notify_recording_state(transcribing_state_callback, True)
             speech = self.transcribe_audio_file(wav_path)
         except Exception as exc:
             if not self.keep_recordings:
                 self._cleanup_paths(wav_path)
             return SpeechResult(ok=False, text="", detail=str(exc))
+        finally:
+            self._notify_recording_state(transcribing_state_callback, False)
 
         if not self.keep_recordings:
             self._cleanup_paths(wav_path)
 
         return speech
 
-    def record_push_to_talk(self, wav_path: Path) -> Path:
-        sample_rate, recorded_chunks = self._capture_push_to_talk_audio()
+    def iter_transcribe_vad(
+        self,
+        *,
+        settings: VadSettings | None = None,
+        wake_word: str | None = None,
+        recording_state_callback: Callable[[bool], None] | None = None,
+        audio_chunk_callback: Callable[[bytes], None] | None = None,
+        transcribing_state_callback: Callable[[bool], None] | None = None,
+        vad_event_callback: Callable[[str], None] | None = None,
+        stop_event: threading.Event | None = None,
+    ):
+        if not self.is_available():
+            yield SpeechResult(
+                ok=False,
+                text="",
+                detail="whisper.cpp executable or model path is missing.",
+            )
+            return
+
+        active_settings = settings or VadSettings()
+        self.recordings_dir.mkdir(parents=True, exist_ok=True)
+        stop = stop_event or threading.Event()
+
+        try:
+            sample_rate = self.sample_rate or int(
+                sd.query_devices(self.device_index, "input")["default_samplerate"]
+            )
+        except Exception as exc:  # pragma: no cover - device-specific branch
+            yield SpeechResult(ok=False, text="", detail=f"Could not read input device settings: {exc}")
+            return
+
+        audio_queue: Queue[bytes] = Queue()
+
+        def callback(indata: bytes, frames: int, time_info: object, status: object) -> None:
+            del frames, time_info
+            if status:
+                self._notify_vad_event(vad_event_callback, f"audio status: {status}")
+            chunk = bytes(indata)
+            audio_queue.put(chunk)
+            self._notify_audio_chunk(audio_chunk_callback, chunk)
+
+        segment_chunks: list[bytes] = []
+        segment_index = 0
+        speech_active = False
+        speech_started_at = 0.0
+        last_voice_at = 0.0
+        wake = (wake_word or "").strip().lower()
+
+        self._notify_vad_event(vad_event_callback, "vad stream start")
+        self._notify_vad_event(
+            vad_event_callback,
+            f"mic capture start sample_rate={sample_rate} blocksize={active_settings.blocksize}",
+        )
+        try:
+            with sd.RawInputStream(
+                samplerate=sample_rate,
+                blocksize=active_settings.blocksize,
+                device=self.device_index,
+                dtype="int16",
+                channels=1,
+                callback=callback,
+            ):
+                while not stop.is_set():
+                    try:
+                        chunk = audio_queue.get(timeout=0.1)
+                    except Empty:
+                        continue
+
+                    now = time.monotonic()
+                    rms = self._calculate_rms(chunk)
+                    voiced = rms >= active_settings.speech_threshold
+
+                    if voiced and not speech_active:
+                        speech_active = True
+                        speech_started_at = now
+                        last_voice_at = now
+                        segment_chunks = []
+                        self._notify_recording_state(recording_state_callback, True)
+                        self._notify_vad_event(vad_event_callback, f"vad speech start rms={rms:.3f}")
+
+                    if not speech_active:
+                        continue
+
+                    segment_chunks.append(chunk)
+                    if voiced:
+                        last_voice_at = now
+
+                    segment_age = now - speech_started_at
+                    silence_age = now - last_voice_at
+                    should_close = (
+                        silence_age >= active_settings.silence_duration_sec
+                        or segment_age >= active_settings.max_segment_sec
+                    )
+                    if not should_close:
+                        continue
+
+                    self._notify_recording_state(recording_state_callback, False)
+                    self._notify_vad_event(vad_event_callback, f"vad speech end duration={segment_age:.2f}s")
+                    speech_active = False
+
+                    if segment_age < active_settings.min_speech_sec:
+                        self._notify_vad_event(vad_event_callback, "vad segment discarded: too short")
+                        segment_chunks = []
+                        continue
+
+                    segment_index += 1
+                    wav_path = self.recordings_dir / f"vad_input_{segment_index}.wav"
+                    try:
+                        self._write_wav(wav_path, segment_chunks, sample_rate)
+                        self._notify_recording_state(transcribing_state_callback, True)
+                        self._notify_vad_event(vad_event_callback, "transcription start")
+                        speech = self.transcribe_audio_file(wav_path)
+                    finally:
+                        self._notify_recording_state(transcribing_state_callback, False)
+                        self._notify_vad_event(vad_event_callback, "transcription end")
+                        if not self.keep_recordings:
+                            self._cleanup_paths(wav_path)
+                    segment_chunks = []
+
+                    if not speech.ok:
+                        yield speech
+                        continue
+
+                    if wake:
+                        normalized = speech.text.lower()
+                        if wake not in normalized:
+                            self._notify_vad_event(vad_event_callback, "wake word not detected")
+                            continue
+                        self._notify_vad_event(vad_event_callback, f"wake word detected: {wake_word}")
+                        speech.text = self._strip_wake_word(speech.text, wake_word or "")
+                        if not speech.text:
+                            continue
+
+                    yield speech
+        except Exception as exc:  # pragma: no cover - device-specific branch
+            yield SpeechResult(ok=False, text="", detail=f"VAD microphone capture failed: {exc}")
+        finally:
+            if speech_active:
+                self._notify_recording_state(recording_state_callback, False)
+            self._notify_vad_event(vad_event_callback, "mic capture stop")
+            self._notify_vad_event(vad_event_callback, "vad stream stop")
+
+    def record_push_to_talk(
+        self,
+        wav_path: Path,
+        recording_state_callback: Callable[[bool], None] | None = None,
+        audio_chunk_callback: Callable[[bytes], None] | None = None,
+    ) -> Path:
+        sample_rate, recorded_chunks = self._capture_push_to_talk_audio(
+            recording_state_callback=recording_state_callback,
+            audio_chunk_callback=audio_chunk_callback,
+        )
         wav_path.parent.mkdir(parents=True, exist_ok=True)
         self._write_wav(wav_path, recorded_chunks, sample_rate)
         return wav_path
@@ -162,7 +335,11 @@ class WhisperCppSpeechService:
             rewrite_log=rewrite_log,
         )
 
-    def _capture_push_to_talk_audio(self) -> tuple[int, list[bytes]]:
+    def _capture_push_to_talk_audio(
+        self,
+        recording_state_callback: Callable[[bool], None] | None = None,
+        audio_chunk_callback: Callable[[bytes], None] | None = None,
+    ) -> tuple[int, list[bytes]]:
         try:
             sample_rate = self.sample_rate or int(
                 sd.query_devices(self.device_index, "input")["default_samplerate"]
@@ -177,7 +354,9 @@ class WhisperCppSpeechService:
             del frames, time_info
             if status:
                 print(f"Audio status: {status}")
-            audio_queue.put(bytes(indata))
+            chunk = bytes(indata)
+            audio_queue.put(chunk)
+            self._notify_audio_chunk(audio_chunk_callback, chunk)
 
         print("\nPress Enter to start recording.")
         input()
@@ -193,6 +372,7 @@ class WhisperCppSpeechService:
         recorded_chunks: list[bytes] = []
 
         try:
+            self._notify_recording_state(recording_state_callback, True)
             with sd.RawInputStream(
                 samplerate=sample_rate,
                 blocksize=8000,
@@ -209,11 +389,43 @@ class WhisperCppSpeechService:
                     self._consume_audio_queue(audio_queue, recorded_chunks)
         except Exception as exc:  # pragma: no cover - device-specific branch
             raise RuntimeError(f"Microphone capture failed: {exc}") from exc
+        finally:
+            self._notify_recording_state(recording_state_callback, False)
 
         if not recorded_chunks:
             raise RuntimeError("No microphone audio was captured.")
 
         return sample_rate, recorded_chunks
+
+    @staticmethod
+    def _notify_recording_state(
+        callback: Callable[[bool], None] | None,
+        active: bool,
+    ) -> None:
+        if callback is None:
+            return
+        with contextlib.suppress(Exception):
+            callback(active)
+
+    @staticmethod
+    def _notify_audio_chunk(
+        callback: Callable[[bytes], None] | None,
+        data: bytes,
+    ) -> None:
+        if callback is None:
+            return
+        with contextlib.suppress(Exception):
+            callback(data)
+
+    @staticmethod
+    def _notify_vad_event(
+        callback: Callable[[str], None] | None,
+        event: str,
+    ) -> None:
+        if callback is None:
+            return
+        with contextlib.suppress(Exception):
+            callback(event)
 
     def _transcribe_file(self, wav_path: Path, output_base: Path, transcript_path: Path) -> str:
         command = [
@@ -451,6 +663,28 @@ class WhisperCppSpeechService:
         for path in paths:
             with contextlib.suppress(FileNotFoundError):
                 path.unlink()
+
+    @staticmethod
+    def _calculate_rms(data: bytes) -> float:
+        if not data:
+            return 0.0
+        samples = array("h")
+        try:
+            samples.frombytes(data)
+        except ValueError:
+            return 0.0
+        if not samples:
+            return 0.0
+        square_sum = sum(float(sample) * float(sample) for sample in samples)
+        return (square_sum / len(samples)) ** 0.5 / 32768.0
+
+    @staticmethod
+    def _strip_wake_word(text: str, wake_word: str) -> str:
+        wake = wake_word.strip()
+        if not wake:
+            return text.strip()
+        stripped = re.sub(rf"\b{re.escape(wake)}\b[:,]?\s*", "", text, count=1, flags=re.IGNORECASE)
+        return " ".join(stripped.split()).strip()
 
     @staticmethod
     def _consume_audio_queue(audio_queue: Queue[bytes], recorded_chunks: list[bytes]) -> None:

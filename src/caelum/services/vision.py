@@ -7,6 +7,8 @@ class VisionService:
     def capabilities(self) -> list[str]:
         return [
             "webcam capture",
+            "background visual context",
+            "modality-safe event triggers",
             "pi camera snapshots",
             "event detection",
             "workspace observation",

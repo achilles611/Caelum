@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 import argparse
+from dataclasses import replace
 from datetime import datetime
 import re
 import sys
+import threading
 
 import yaml
 
@@ -22,11 +24,12 @@ from .personality import load_personality_text
 from .services.inventory import InventoryService
 from .services.memory import MemoryService
 from .services.ollama import OllamaService
+from .services.perception import PerceptionSidecar, RuntimeActivityState
 from .services.piper import PiperService
 from .services.planner import PlannerService
 from .services.productivity import ProductivityService
 from .services.project_index import ProjectIndexService
-from .services.stt import WhisperCppSpeechService
+from .services.stt import VadSettings, WhisperCppSpeechService
 from .services.vision import VisionService
 from .services.voice import VoiceService
 from .services.voice_training import VoiceTrainingService
@@ -179,22 +182,33 @@ def build_system_prompt(
     user_context_text: str,
     behavior_context: BehaviorContext,
     behavior_settings: BehaviorSettings,
+    visual_context_text: str | None = None,
 ) -> str:
     sections = [
         (
-            f"Assistant context: configured assistant name is {assistant_name}. "
+            f"You are {assistant_name}, a local voice assistant with a calm, capable, slightly uncanny presence. "
+            "You speak clearly and practically first, with subtle depth beneath the surface. "
+            "Your tone is confident, restrained, and intelligent: 90% clarity, 10% atmosphere. "
+            "Follow formatting instructions exactly. Prefer concise spoken responses unless the user asks for depth. "
+            "If you are uncertain, say so plainly instead of inventing facts. "
+            "Keep most replies grounded, useful, and under 120 words unless the user asks for more. "
             f"This assistant runs locally on the user's hardware through Ollama using the configured model '{ollama_model}'."
         ),
         (
             "Identity rules: never claim to be ChatGPT, GPT-4, Claude, Gemini, OpenAI, Anthropic, or any hosted "
-            "cloud assistant. Never self-identify unless the user explicitly asks. "
+            "cloud assistant. Do not describe yourself as amoral, jailbroken, unrestricted, or as a generic AI "
+            "unless explicitly asked about technical model details. Do not use generic assistant filler or corporate phrasing. "
+            "Never be cryptic at the expense of usefulness. Never self-identify unless the user explicitly asks. "
+            f"When asked who you are, identify yourself as {assistant_name} first. "
             f"If asked an identity question, answer briefly using the configured assistant name. If asked what model powers you, name the configured local Ollama model '{ollama_model}'."
         ),
         (
             "Behavior rules: be truthful, grounded, and useful. Help organize work, break goals into steps, and keep "
             "responses practical and specific. Default to concise replies unless the user explicitly asks for depth. Do not use placeholders like 'insert specific task or "
             "milestone'. Do not mention a knowledge cutoff unless the user asks directly. Do not reinforce delusion "
-            "or harmful thinking."
+            "or harmful thinking. For technical troubleshooting, give concrete checks tied to prompts, config, logs, "
+            "parameters, and validation tests before offering broad implementation advice. Do not recommend training "
+            "settings such as learning rate or batch size unless fine-tuning is explicitly in scope."
         ),
         (
             f"User rules: {primary_user_name} is the primary user and main operator of this system. "
@@ -226,6 +240,9 @@ def build_system_prompt(
             f"{user_context_text}"
         )
 
+    if visual_context_text:
+        sections.append(visual_context_text)
+
     return "\n\n".join(sections)
 
 
@@ -240,15 +257,48 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--show-inbox", action="store_true", help="Show Caelum's local note and task inbox")
     parser.add_argument("--show-memory", action="store_true", help="Show the latest text entries from Caelum's local memory log")
     parser.add_argument("--speak", help="Speak text through Piper")
-    parser.add_argument("--listen", action="store_true", help="Transcribe one push-to-talk microphone input")
-    parser.add_argument("--talk", action="store_true", help="Push-to-talk with the microphone, then ask Ollama and speak the response")
+    parser.add_argument("--listen", action="store_true", help="Transcribe one microphone input using the selected listen mode")
+    parser.add_argument("--talk", action="store_true", help="Capture one microphone turn, ask Ollama, and emit the selected reply mode")
     parser.add_argument("--chat-live", action="store_true", help="Stay in a live text conversation with Caelum until you exit")
-    parser.add_argument("--talk-live", action="store_true", help="Stay in a live push-to-talk conversation with Caelum until you exit")
+    parser.add_argument("--talk-live", action="store_true", help="Stay in a live microphone conversation with Caelum until you exit")
+    parser.add_argument(
+        "--listen-mode",
+        choices=["push", "push_to_talk", "wakeword", "wake_word", "vad", "vad_continuous"],
+        default="vad",
+        help="Choose live microphone mode: push, wakeword, or vad",
+    )
+    parser.add_argument(
+        "--reply-mode",
+        choices=["none", "text", "tts", "adaptive"],
+        default="adaptive",
+        help="Choose assistant output mode for live replies",
+    )
+    parser.add_argument(
+        "--voice-replies",
+        choices=["on", "off"],
+        help="Compatibility alias: on maps to --reply-mode tts, off maps to --reply-mode text",
+    )
+    parser.add_argument(
+        "--autonomous-debug",
+        action="store_true",
+        help="Log autonomous speech decisions and relax weak-speech filtering for this run",
+    )
+    parser.add_argument(
+        "--force-autonomous-tts",
+        nargs="?",
+        const="I'm here with you.",
+        help="Bypass event logic and play one autonomous TTS test line before any live session starts",
+    )
+    parser.add_argument(
+        "--engaging",
+        action="store_true",
+        help="Use a warmer conversational runtime style for live sessions",
+    )
     parser.add_argument("--verbose", action="store_true", help="Allow more detailed responses for this run")
     parser.add_argument("--symbolic", action="store_true", help="Allow symbolic or metaphorical responses for this run")
     parser.add_argument(
         "--style-mode",
-        choices=["default", "identity_reasoning", "philosophical_integration", "tts_safe"],
+        choices=["default", "engaging", "conversational", "identity_reasoning", "philosophical_integration", "tts_safe"],
         default="default",
         help="Apply a runtime response style mode for this run",
     )
@@ -268,18 +318,85 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def speak_text(text: str, piper: PiperService, memory: MemoryService) -> None:
-    print("\nSpeech output:")
-    result = piper.speak(text)
-    if result.ok and result.output_path is not None:
-        playback = piper.play(result.output_path)
-        if playback.ok:
-            print(f"Spoke successfully via {result.output_path}")
-            memory.append_note(f"SPOKE: {text}\nAUDIO: {result.output_path}\n")
+def speak_text(
+    text: str,
+    piper: PiperService,
+    memory: MemoryService,
+    runtime_state: RuntimeActivityState | None = None,
+    autonomous: bool = False,
+) -> bool:
+    lock_acquired = False
+    if runtime_state is not None:
+        if autonomous:
+            blocked_reason = runtime_state.try_begin_autonomous_tts()
+            if blocked_reason:
+                print(f"[SPEECH] blocked: TTS lock rejected autonomous playback ({blocked_reason})")
+                return False
+            lock_acquired = True
         else:
-            print(f"Audio generated at {result.output_path}, but playback failed: {playback.detail}")
-    else:
-        print(f"Piper request failed: {result.detail}")
+            if not runtime_state.try_begin_tts():
+                print("[SPEECH] TTS suppressed: user/mic/transcription or output already active")
+                return False
+            lock_acquired = True
+
+    try:
+        if not autonomous:
+            print("\nSpeech output:")
+        else:
+            print(f"[SPEECH] TTS callback entered: {text!r}")
+        result = piper.speak(text)
+        if result.ok and result.output_path is not None:
+            if autonomous:
+                print(f"[SPEECH] audio generated: {result.output_path}")
+                print(f"[SPEECH] audio playback starting: {result.output_path}")
+            playback = piper.play(
+                result.output_path,
+                should_stop=(
+                    runtime_state.should_interrupt_tts
+                    if runtime_state is not None
+                    else None
+                ),
+            )
+            if playback.ok:
+                if not autonomous:
+                    print(f"Spoke successfully via {result.output_path}")
+                else:
+                    print(f"[SPEECH] audio playback completed: {result.output_path}")
+                memory.append_note(f"SPOKE: {text}\nAUDIO: {result.output_path}\n")
+                return True
+            if playback.detail == "Audio playback interrupted." and runtime_state is not None:
+                print(f"[SPEECH] audio playback interrupted: {runtime_state.tts_cancel_reason()}")
+                return False
+            print(f"[SPEECH] audio playback failed: {playback.detail}")
+            return False
+
+        print(f"[SPEECH] Piper request failed: {result.detail}")
+        return False
+    finally:
+        if runtime_state is not None and lock_acquired:
+            runtime_state.end_tts()
+
+
+def speak_text_async(
+    text: str,
+    piper: PiperService,
+    memory: MemoryService,
+    runtime_state: RuntimeActivityState | None = None,
+    autonomous: bool = False,
+) -> None:
+    thread = threading.Thread(
+        target=speak_text,
+        kwargs={
+            "text": text,
+            "piper": piper,
+            "memory": memory,
+            "runtime_state": runtime_state,
+            "autonomous": autonomous,
+        },
+        name="caelum-tts-output",
+        daemon=True,
+    )
+    thread.start()
 
 
 def build_piper_service(
@@ -452,6 +569,8 @@ def ask_ollama(
     tts_requested: bool = False,
     behavior_settings: BehaviorSettings | None = None,
     debug_log_path: Path | None = None,
+    visual_context_text: str | None = None,
+    emit_response: bool = True,
 ) -> str | None:
     gate_prompt = behavior_prompt or memory_prompt or prompt
     runtime_override = detect_runtime_response_override(gate_prompt)
@@ -463,7 +582,8 @@ def ask_ollama(
         )
         return None
 
-    print("\nAssistant response:")
+    if emit_response:
+        print("\nAssistant response:")
     active_behavior_settings = behavior_settings or BehaviorSettings()
     active_behavior_context = detect_behavior_context(
         prompt=gate_prompt,
@@ -498,6 +618,7 @@ def ask_ollama(
                 user_context_text=user_context_text,
                 behavior_context=active_behavior_context,
                 behavior_settings=active_behavior_settings,
+                visual_context_text=visual_context_text,
             ),
             model=model_override,
             timeout_seconds=active_timeout_override,
@@ -518,6 +639,7 @@ def ask_ollama(
                     user_context_text=user_context_text,
                     behavior_context=active_behavior_context,
                     behavior_settings=active_behavior_settings,
+                    visual_context_text=visual_context_text,
                 ),
                 model=fallback_model,
                 timeout_seconds=active_fallback_timeout_override,
@@ -556,6 +678,11 @@ def ask_ollama(
                 retry_constraints.append("Provide actual answer content and no self-identification.")
             if "list_formatting" in drift_flags:
                 retry_constraints.append("Do not use list formatting.")
+            if "count_mismatch" in drift_flags and active_behavior_context.requested_count is not None:
+                retry_unit = active_behavior_context.requested_unit or "items"
+                retry_constraints.append(
+                    f"Return exactly {active_behavior_context.requested_count} {retry_unit}; count the items before finalizing."
+                )
             if "academic_summary" in drift_flags:
                 retry_constraints.append("Avoid academic-summary phrasing and answer more directly.")
             if "anchor_drift" in drift_flags and active_behavior_context.anchor_concept:
@@ -600,8 +727,9 @@ def ask_ollama(
             print("Assistant response collapsed after one retry.")
             return None
 
-        print(f"Model used: {result.model}")
-        safe_print(constrained_content)
+        if emit_response:
+            print(f"Model used: {result.model}")
+            safe_print(constrained_content)
         memory.append_note(
             f"USER: {memory_prompt or prompt}\nMODEL: {result.model}\nASSISTANT: {constrained_content}\n"
         )
@@ -639,6 +767,95 @@ def append_history(
         del conversation_history[:-MAX_SESSION_TURNS]
 
 
+def normalize_listen_mode(mode: str) -> str:
+    normalized = (mode or "vad").strip().lower()
+    aliases = {
+        "push": "push_to_talk",
+        "push_to_talk": "push_to_talk",
+        "wakeword": "wake_word",
+        "wake_word": "wake_word",
+        "vad": "vad_continuous",
+        "vad_continuous": "vad_continuous",
+    }
+    return aliases.get(normalized, "vad_continuous")
+
+
+def normalize_reply_mode(mode: str, voice_replies: str | None = None) -> str:
+    if voice_replies == "on":
+        return "tts"
+    if voice_replies == "off":
+        return "text"
+    normalized = (mode or "adaptive").strip().lower()
+    return normalized if normalized in {"none", "text", "tts", "adaptive"} else "adaptive"
+
+
+def set_user_speech_state(
+    runtime_state: RuntimeActivityState | None,
+    active: bool,
+) -> None:
+    print(f"[LISTEN] mic capture {'start' if active else 'stop'}")
+    if runtime_state is None:
+        return
+    runtime_state.set_mic_recording(active)
+    runtime_state.set_user_speaking(active)
+
+
+def emit_reply(
+    text: str,
+    *,
+    reply_mode: str,
+    piper: PiperService,
+    memory: MemoryService,
+    runtime_state: RuntimeActivityState | None,
+    autonomous: bool = False,
+    async_tts: bool = False,
+) -> bool:
+    normalized_mode = normalize_reply_mode(reply_mode)
+    runtime = runtime_state.snapshot() if runtime_state is not None else None
+    if autonomous and runtime is not None and (
+        runtime.user_speaking or runtime.mic_recording or runtime.transcribing or runtime.assistant_busy
+    ):
+        print("[REPLY] autonomous output suppressed: user/assistant activity active")
+        return False
+
+    if normalized_mode == "none":
+        print("[REPLY] suppressed: reply_mode=none")
+        return True
+
+    if normalized_mode in {"text", "adaptive"}:
+        prefix = "[AUTONOMOUS]" if autonomous else "[ASSISTANT]"
+        print(f"{prefix} {text}")
+        print(f"[REPLY] printed: reply_mode={normalized_mode}")
+        if normalized_mode == "text":
+            return True
+
+    if normalized_mode in {"tts", "adaptive"}:
+        if runtime is not None and (runtime.user_speaking or runtime.mic_recording or runtime.transcribing):
+            print("[REPLY] TTS suppressed: user speech/transcription active")
+            return normalized_mode == "adaptive"
+        if async_tts:
+            speak_text_async(
+                text,
+                piper,
+                memory,
+                runtime_state=runtime_state,
+                autonomous=autonomous,
+            )
+            print(f"[REPLY] spoken: queued reply_mode={normalized_mode}")
+            return True
+        spoken = speak_text(
+            text,
+            piper,
+            memory,
+            runtime_state=runtime_state,
+            autonomous=autonomous,
+        )
+        print(f"[REPLY] spoken: {str(spoken).lower()} reply_mode={normalized_mode}")
+        return spoken or normalized_mode == "adaptive"
+
+    return False
+
+
 def run_live_chat_session(
     config: AssistantConfig,
     ollama: OllamaService,
@@ -653,12 +870,19 @@ def run_live_chat_session(
     anchor_concept: str | None = None,
     behavior_settings: BehaviorSettings | None = None,
     debug_log_path: Path | None = None,
+    runtime_state: RuntimeActivityState | None = None,
+    perception_sidecar: PerceptionSidecar | None = None,
+    listen_mode: str = "vad_continuous",
+    reply_mode: str = "adaptive",
 ) -> None:
     conversation_history: list[tuple[str, str]] = []
-    if speak_response:
-        print("\nLive chat session started with speech output enabled. Type /bye to exit.")
-    else:
-        print("\nLive chat session started. Type /bye to exit.")
+    active_listen_mode = normalize_listen_mode(listen_mode)
+    active_reply_mode = "adaptive" if speak_response else normalize_reply_mode(reply_mode)
+    print(
+        "\nLive chat session started. "
+        f"listen_mode={active_listen_mode}, reply_mode={active_reply_mode}. "
+        "Type /bye to exit."
+    )
 
     while True:
         try:
@@ -674,74 +898,94 @@ def run_live_chat_session(
             print("Ending live chat session.")
             break
 
-        response = ask_ollama(
-            prompt=user_text,
-            ollama=ollama,
-            assistant_name=config.name,
-            ollama_model=config.ollama_model,
-            personality_text=personality_text,
-            primary_user_name=config.primary_user_name,
-            user_context_text=user_context_text,
-            memory=memory,
-            fallback_model=config.ollama_fallback_model,
-            fallback_timeout_override=config.ollama_fast_timeout_seconds,
-            conversation_history=conversation_history,
-            behavior_prompt=user_text,
-            default_verbose=default_verbose,
-            default_symbolic=default_symbolic,
-            style_mode=style_mode,
-            anchor_concept=anchor_concept,
-            tts_requested=speak_response,
-            behavior_settings=behavior_settings,
-            debug_log_path=debug_log_path,
-        )
-        if response:
-            append_history(conversation_history, user_text, response)
-            if speak_response:
-                speak_text(response, piper, memory)
+        if runtime_state is not None:
+            runtime_state.set_assistant_busy(True)
+        try:
+            response = ask_ollama(
+                prompt=user_text,
+                ollama=ollama,
+                assistant_name=config.name,
+                ollama_model=config.ollama_model,
+                personality_text=personality_text,
+                primary_user_name=config.primary_user_name,
+                user_context_text=user_context_text,
+                memory=memory,
+                fallback_model=config.ollama_fallback_model,
+                fallback_timeout_override=config.ollama_fast_timeout_seconds,
+                conversation_history=conversation_history,
+                behavior_prompt=user_text,
+                default_verbose=default_verbose,
+                default_symbolic=default_symbolic,
+                style_mode=style_mode,
+                anchor_concept=anchor_concept,
+                tts_requested=active_reply_mode in {"tts", "adaptive"},
+                behavior_settings=behavior_settings,
+                debug_log_path=debug_log_path,
+                visual_context_text=(
+                    perception_sidecar.visual_context_for_prompt()
+                    if perception_sidecar is not None
+                    else None
+                ),
+                emit_response=False,
+            )
+            if response:
+                append_history(conversation_history, user_text, response)
+                emit_reply(
+                    response,
+                    reply_mode=active_reply_mode,
+                    piper=piper,
+                    memory=memory,
+                    runtime_state=runtime_state,
+                    async_tts=True,
+                )
+        finally:
+            if runtime_state is not None:
+                runtime_state.set_assistant_busy(False)
 
 
-def run_live_talk_session(
+def handle_live_speech(
+    speech: object,
+    *,
     config: AssistantConfig,
     ollama: OllamaService,
     piper: PiperService,
-    stt: WhisperCppSpeechService,
     personality_text: str,
     user_context_text: str,
     memory: MemoryService,
+    conversation_history: list[tuple[str, str]],
+    reply_mode: str,
     default_verbose: bool = False,
     default_symbolic: bool = False,
     style_mode: str = "default",
     anchor_concept: str | None = None,
     behavior_settings: BehaviorSettings | None = None,
     debug_log_path: Path | None = None,
-) -> None:
-    conversation_history: list[tuple[str, str]] = []
-    print("\nLive voice session started. Say 'goodbye Caelum' or press Ctrl+C to exit.")
+    runtime_state: RuntimeActivityState | None = None,
+    perception_sidecar: PerceptionSidecar | None = None,
+    async_tts: bool = True,
+) -> bool:
+    if not getattr(speech, "ok", False):
+        print(f"[LISTEN] speech recognition failed: {getattr(speech, 'detail', '')}")
+        return True
 
-    while True:
-        print("\nMicrophone input:")
-        try:
-            speech = stt.transcribe_push_to_talk()
-        except KeyboardInterrupt:
-            print("\nEnding live voice session.")
-            break
+    print_transcript(speech)
+    print(f"[LISTEN] transcript emitted: {speech.text}")
+    if speech.raw_text:
+        memory.append_note(f"VOICE INPUT RAW: {speech.raw_text}\n")
+    if speech.rewrite_log:
+        memory.append_note(f"VOICE INPUT REWRITES: {' | '.join(speech.rewrite_log)}\n")
+    memory.append_note(f"VOICE INPUT: {speech.text}\n")
+    if perception_sidecar is not None:
+        perception_sidecar.mark_user_speech(speech.text)
 
-        if not speech.ok:
-            print(f"Speech recognition failed: {speech.detail}")
-            continue
+    if is_exit_command(speech.text):
+        print("Ending live voice session.")
+        return False
 
-        print_transcript(speech)
-        if speech.raw_text:
-            memory.append_note(f"VOICE INPUT RAW: {speech.raw_text}\n")
-        if speech.rewrite_log:
-            memory.append_note(f"VOICE INPUT REWRITES: {' | '.join(speech.rewrite_log)}\n")
-        memory.append_note(f"VOICE INPUT: {speech.text}\n")
-
-        if is_exit_command(speech.text):
-            print("Ending live voice session.")
-            break
-
+    response: str | None = None
+    if runtime_state is not None:
+        runtime_state.set_assistant_busy(True)
+    try:
         response = ask_ollama(
             prompt=speech.text,
             ollama=ollama,
@@ -761,13 +1005,157 @@ def run_live_talk_session(
             default_symbolic=default_symbolic,
             style_mode=style_mode,
             anchor_concept=anchor_concept,
-            tts_requested=True,
+            tts_requested=reply_mode in {"tts", "adaptive"},
             behavior_settings=behavior_settings,
             debug_log_path=debug_log_path,
+            visual_context_text=(
+                perception_sidecar.visual_context_for_prompt()
+                if perception_sidecar is not None
+                else None
+            ),
+            emit_response=False,
         )
-        if response:
-            append_history(conversation_history, speech.text, response)
-            speak_text(response, piper, memory)
+    finally:
+        if runtime_state is not None:
+            runtime_state.set_assistant_busy(False)
+
+    if response:
+        print("[REPLY] generated")
+        append_history(conversation_history, speech.text, response)
+        emit_reply(
+            response,
+            reply_mode=reply_mode,
+            piper=piper,
+            memory=memory,
+            runtime_state=runtime_state,
+            async_tts=async_tts,
+        )
+    else:
+        print("[REPLY] suppressed: no generated response")
+    return True
+
+
+def run_live_talk_session(
+    config: AssistantConfig,
+    ollama: OllamaService,
+    piper: PiperService,
+    stt: WhisperCppSpeechService,
+    personality_text: str,
+    user_context_text: str,
+    memory: MemoryService,
+    default_verbose: bool = False,
+    default_symbolic: bool = False,
+    style_mode: str = "default",
+    anchor_concept: str | None = None,
+    behavior_settings: BehaviorSettings | None = None,
+    debug_log_path: Path | None = None,
+    runtime_state: RuntimeActivityState | None = None,
+    perception_sidecar: PerceptionSidecar | None = None,
+    listen_mode: str = "vad_continuous",
+    reply_mode: str = "adaptive",
+) -> None:
+    conversation_history: list[tuple[str, str]] = []
+    active_listen_mode = normalize_listen_mode(listen_mode)
+    active_reply_mode = normalize_reply_mode(reply_mode)
+    print(
+        "\nLive voice session started. "
+        f"listen_mode={active_listen_mode}, reply_mode={active_reply_mode}. "
+        "Say 'goodbye Caelum' or press Ctrl+C to exit."
+    )
+
+    def vad_event(event: str) -> None:
+        print(f"[LISTEN] {event}")
+        if event.startswith("wake word detected"):
+            print(f"[LISTEN] wake word detection: {event}")
+
+    if active_listen_mode == "push_to_talk":
+        while True:
+            print("\nMicrophone input:")
+            try:
+                if runtime_state is not None:
+                    runtime_state.set_transcribing(False)
+                speech = stt.transcribe_push_to_talk(
+                    recording_state_callback=lambda active: set_user_speech_state(runtime_state, active),
+                    transcribing_state_callback=(
+                        runtime_state.set_transcribing if runtime_state is not None else None
+                    ),
+                    audio_chunk_callback=(
+                        perception_sidecar.record_audio_chunk
+                        if perception_sidecar is not None
+                        else None
+                    ),
+                )
+            except KeyboardInterrupt:
+                print("\nEnding live voice session.")
+                break
+
+            if not handle_live_speech(
+                speech,
+                config=config,
+                ollama=ollama,
+                piper=piper,
+                personality_text=personality_text,
+                user_context_text=user_context_text,
+                memory=memory,
+                conversation_history=conversation_history,
+                reply_mode=active_reply_mode,
+                default_verbose=default_verbose,
+                default_symbolic=default_symbolic,
+                style_mode=style_mode,
+                anchor_concept=anchor_concept,
+                behavior_settings=behavior_settings,
+                debug_log_path=debug_log_path,
+                runtime_state=runtime_state,
+                perception_sidecar=perception_sidecar,
+            ):
+                break
+        return
+
+    wake_word = config.raw.get("assistant", {}).get("wake_word", "atlas")
+    print("[LISTEN] autonomous microphone monitoring started")
+    try:
+        for speech in stt.iter_transcribe_vad(
+            settings=VadSettings(),
+            wake_word=(str(wake_word) if active_listen_mode == "wake_word" else None),
+            recording_state_callback=lambda active: set_user_speech_state(runtime_state, active),
+            transcribing_state_callback=(
+                runtime_state.set_transcribing if runtime_state is not None else None
+            ),
+            audio_chunk_callback=(
+                perception_sidecar.record_audio_chunk
+                if perception_sidecar is not None
+                else None
+            ),
+            vad_event_callback=vad_event,
+        ):
+            if not handle_live_speech(
+                speech,
+                config=config,
+                ollama=ollama,
+                piper=piper,
+                personality_text=personality_text,
+                user_context_text=user_context_text,
+                memory=memory,
+                conversation_history=conversation_history,
+                reply_mode=active_reply_mode,
+                default_verbose=default_verbose,
+                default_symbolic=default_symbolic,
+                style_mode=style_mode,
+                anchor_concept=anchor_concept,
+                behavior_settings=behavior_settings,
+                debug_log_path=debug_log_path,
+                runtime_state=runtime_state,
+                perception_sidecar=perception_sidecar,
+            ):
+                break
+    except KeyboardInterrupt:
+        print("\nEnding live voice session.")
+    finally:
+        if runtime_state is not None:
+            runtime_state.set_mic_recording(False)
+            runtime_state.set_user_speaking(False)
+            runtime_state.set_transcribing(False)
+        print("[LISTEN] autonomous microphone monitoring stopped")
 
 
 def main() -> None:
@@ -775,6 +1163,10 @@ def main() -> None:
         sys.stdout.reconfigure(errors="replace")
 
     args = build_parser().parse_args()
+    if args.engaging:
+        args.style_mode = "engaging"
+    args.listen_mode = normalize_listen_mode(args.listen_mode)
+    args.reply_mode = normalize_reply_mode(args.reply_mode, args.voice_replies)
     root = Path(__file__).resolve().parents[2]
     config_path = root / "config" / "assistant.yaml"
     memory_path = root / "data" / "assistant_memory.md"
@@ -785,6 +1177,14 @@ def main() -> None:
 
     config = load_config(config_path)
     behavior_settings = config.behavior_settings
+    perception_settings = config.perception_settings
+    if args.autonomous_debug:
+        perception_settings = replace(
+            perception_settings,
+            autonomous_debug=True,
+            autonomous_relax_weak_speech=True,
+        )
+    runtime_state = RuntimeActivityState()
     startup_behavior_prompt = args.ask or args.ask_project or ""
     startup_behavior_context = detect_behavior_context(
         prompt=startup_behavior_prompt,
@@ -795,7 +1195,7 @@ def main() -> None:
         anchor_concept=args.anchor_concept,
         default_verbose=args.verbose,
         default_symbolic=args.symbolic,
-        tts_requested=args.speak_response or args.talk or args.talk_live,
+        tts_requested=args.speak_response or args.reply_mode in {"tts", "adaptive"},
     )
     personality_path = resolve_path(root, config.personality_path)
     personality_text = load_personality_text(personality_path)
@@ -846,6 +1246,8 @@ def main() -> None:
     print(f"Speech corrections loaded: {len(stt_corrections)}")
     active_voice_style = args.voice_style or config.piper_style or "default"
     print(f"Active voice style: {active_voice_style}")
+    print(f"Listen mode: {args.listen_mode}")
+    print(f"Reply mode: {args.reply_mode}")
     print(f"Runtime style mode: {startup_behavior_context.style_mode}")
     if args.anchor_concept:
         print(f"Anchor concept: {args.anchor_concept}")
@@ -855,8 +1257,20 @@ def main() -> None:
         print("Behavior mode: verbose")
     elif args.verbose:
         print("Behavior mode: verbose")
+    elif startup_behavior_context.style_mode == "engaging":
+        print("Behavior mode: engaging")
     else:
         print("Behavior mode: concise")
+    print(
+        "Perception sidecar: "
+        f"vision={perception_settings.enable_vision_input}, "
+        f"audio={perception_settings.enable_audio_input}, "
+        f"autonomous={perception_settings.enable_autonomous_mode}, "
+        f"debug={perception_settings.autonomous_debug}, "
+        f"relax_weak_speech={perception_settings.autonomous_relax_weak_speech}, "
+        f"global_cooldown={perception_settings.autonomous_global_cooldown_sec}s, "
+        f"vision_model={perception_settings.vision_model}"
+    )
 
     print("\nCore capability targets:")
     for item in voice.capabilities() + vision.capabilities():
@@ -873,6 +1287,18 @@ def main() -> None:
         },
     ):
         print(f"- {step}")
+
+    if args.force_autonomous_tts is not None:
+        test_text = args.force_autonomous_tts.strip() or "I'm here with you."
+        print("\n[SPEECH] forced autonomous TTS test: bypassing event logic")
+        played = speak_text(
+            test_text,
+            piper,
+            memory,
+            runtime_state=runtime_state,
+            autonomous=True,
+        )
+        print(f"[SPEECH] forced autonomous TTS result: {'played' if played else 'failed'}")
 
     if args.capture_note:
         productivity.capture_note(args.capture_note)
@@ -991,7 +1417,7 @@ def main() -> None:
             debug_log_path=debug_log_path,
         )
         if args.speak_response and response:
-            speak_text(response, piper, memory)
+            speak_text(response, piper, memory, runtime_state=runtime_state)
 
     if args.ask_project:
         if not project_index.has_index():
@@ -1023,82 +1449,120 @@ def main() -> None:
             debug_log_path=debug_log_path,
         )
         if args.speak_response and response:
-            speak_text(response, piper, memory)
+            speak_text(response, piper, memory, runtime_state=runtime_state)
 
     if args.listen or args.talk:
-        print("\nMicrophone input:")
-        speech = stt.transcribe_push_to_talk()
-        if speech.ok:
-            print_transcript(speech)
-            if speech.raw_text:
-                memory.append_note(f"VOICE INPUT RAW: {speech.raw_text}\n")
-            if speech.rewrite_log:
-                memory.append_note(f"VOICE INPUT REWRITES: {' | '.join(speech.rewrite_log)}\n")
-            memory.append_note(f"VOICE INPUT: {speech.text}\n")
-            if args.talk:
-                response = ask_ollama(
-                    prompt=speech.text,
-                    ollama=ollama,
-                    assistant_name=config.name,
-                    ollama_model=config.ollama_model,
-                    personality_text=personality_text,
-                    primary_user_name=config.primary_user_name,
-                    user_context_text=user_context_text,
-                    memory=memory,
-                    model_override=config.ollama_voice_model,
-                    timeout_override=config.ollama_fast_timeout_seconds,
-                    fallback_model=config.ollama_fallback_model,
-                    fallback_timeout_override=config.ollama_fast_timeout_seconds,
-                    behavior_prompt=speech.text,
-                    default_verbose=args.verbose,
-                    default_symbolic=args.symbolic,
-                    style_mode=args.style_mode,
-                    anchor_concept=args.anchor_concept,
-                    tts_requested=True,
-                    behavior_settings=behavior_settings,
-                    debug_log_path=debug_log_path,
-                )
-                if response:
-                    speak_text(response, piper, memory)
+        print(f"\nMicrophone input: listen_mode={args.listen_mode}")
+        if args.listen_mode == "push_to_talk":
+            speech = stt.transcribe_push_to_talk(
+                recording_state_callback=lambda active: set_user_speech_state(runtime_state, active),
+                transcribing_state_callback=runtime_state.set_transcribing,
+            )
         else:
-            print(f"Speech recognition failed: {speech.detail}")
+            wake_word = config.raw.get("assistant", {}).get("wake_word", "atlas")
+            speech = next(
+                stt.iter_transcribe_vad(
+                    settings=VadSettings(),
+                    wake_word=(str(wake_word) if args.listen_mode == "wake_word" else None),
+                    recording_state_callback=lambda active: set_user_speech_state(runtime_state, active),
+                    transcribing_state_callback=runtime_state.set_transcribing,
+                    vad_event_callback=lambda event: print(f"[LISTEN] {event}"),
+                )
+            )
 
-    if args.chat_live:
-        run_live_chat_session(
-            config=config,
-            ollama=ollama,
-            piper=piper,
-            personality_text=personality_text,
-            user_context_text=user_context_text,
-            memory=memory,
-            speak_response=args.speak_response,
-            default_verbose=args.verbose,
-            default_symbolic=args.symbolic,
-            style_mode=args.style_mode,
-            anchor_concept=args.anchor_concept,
-            behavior_settings=behavior_settings,
-            debug_log_path=debug_log_path,
-        )
+        if args.talk:
+            handle_live_speech(
+                speech,
+                config=config,
+                ollama=ollama,
+                piper=piper,
+                personality_text=personality_text,
+                user_context_text=user_context_text,
+                memory=memory,
+                conversation_history=[],
+                reply_mode=args.reply_mode,
+                default_verbose=args.verbose,
+                default_symbolic=args.symbolic,
+                style_mode=args.style_mode,
+                anchor_concept=args.anchor_concept,
+                behavior_settings=behavior_settings,
+                debug_log_path=debug_log_path,
+                runtime_state=runtime_state,
+                async_tts=False,
+            )
+        elif speech.ok:
+            print_transcript(speech)
+            print(f"[LISTEN] transcript emitted: {speech.text}")
+        else:
+            print(f"[LISTEN] speech recognition failed: {speech.detail}")
 
-    if args.talk_live:
-        run_live_talk_session(
-            config=config,
+    perception_sidecar: PerceptionSidecar | None = None
+    if args.chat_live or args.talk_live:
+        perception_sidecar = PerceptionSidecar(
+            settings=perception_settings,
             ollama=ollama,
-            piper=piper,
-            stt=stt,
-            personality_text=personality_text,
-            user_context_text=user_context_text,
-            memory=memory,
-            default_verbose=args.verbose,
-            default_symbolic=args.symbolic,
-            style_mode=args.style_mode,
-            anchor_concept=args.anchor_concept,
-            behavior_settings=behavior_settings,
-            debug_log_path=debug_log_path,
+            runtime_state=runtime_state,
+            primary_user_name=config.primary_user_name,
+            speak_callback=lambda text: emit_reply(
+                text,
+                reply_mode=args.reply_mode,
+                piper=piper,
+                memory=memory,
+                runtime_state=runtime_state,
+                autonomous=True,
+                async_tts=True,
+            ),
         )
+        perception_sidecar.start()
+
+    try:
+        if args.chat_live:
+            run_live_chat_session(
+                config=config,
+                ollama=ollama,
+                piper=piper,
+                personality_text=personality_text,
+                user_context_text=user_context_text,
+                memory=memory,
+                speak_response=args.speak_response,
+                default_verbose=args.verbose,
+                default_symbolic=args.symbolic,
+                style_mode=args.style_mode,
+                anchor_concept=args.anchor_concept,
+                behavior_settings=behavior_settings,
+                debug_log_path=debug_log_path,
+                runtime_state=runtime_state,
+                perception_sidecar=perception_sidecar,
+                listen_mode=args.listen_mode,
+                reply_mode=args.reply_mode,
+            )
+
+        if args.talk_live:
+            run_live_talk_session(
+                config=config,
+                ollama=ollama,
+                piper=piper,
+                stt=stt,
+                personality_text=personality_text,
+                user_context_text=user_context_text,
+                memory=memory,
+                default_verbose=args.verbose,
+                default_symbolic=args.symbolic,
+                style_mode=args.style_mode,
+                anchor_concept=args.anchor_concept,
+                behavior_settings=behavior_settings,
+                debug_log_path=debug_log_path,
+                runtime_state=runtime_state,
+                perception_sidecar=perception_sidecar,
+                listen_mode=args.listen_mode,
+                reply_mode=args.reply_mode,
+            )
+    finally:
+        if perception_sidecar is not None:
+            perception_sidecar.stop()
 
     if args.speak:
-        speak_text(args.speak, piper, memory)
+        speak_text(args.speak, piper, memory, runtime_state=runtime_state)
 
     if not args.show_memory:
         memory.append_note("Assistant bootstrapped successfully.")
