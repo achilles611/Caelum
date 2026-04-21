@@ -324,17 +324,22 @@ def speak_text(
     memory: MemoryService,
     runtime_state: RuntimeActivityState | None = None,
     autonomous: bool = False,
+    reply_lane: str = "user_reply",
 ) -> bool:
+    lane = "autonomous" if autonomous else reply_lane
     lock_acquired = False
+    print(f"[SPEECH] TTS callback start: lane={lane}")
     if runtime_state is not None:
         if autonomous:
             blocked_reason = runtime_state.try_begin_autonomous_tts()
             if blocked_reason:
+                print(f"[SPEECH] TTS callback failure: lane={lane} reason={blocked_reason}")
                 print(f"[SPEECH] blocked: TTS lock rejected autonomous playback ({blocked_reason})")
                 return False
             lock_acquired = True
         else:
-            if not runtime_state.try_begin_tts():
+            if not runtime_state.try_begin_tts(lane=lane):
+                print(f"[SPEECH] TTS callback failure: lane={lane} reason=user/mic/transcription or output already active")
                 print("[SPEECH] TTS suppressed: user/mic/transcription or output already active")
                 return False
             lock_acquired = True
@@ -352,7 +357,7 @@ def speak_text(
             playback = piper.play(
                 result.output_path,
                 should_stop=(
-                    runtime_state.should_interrupt_tts
+                    lambda: runtime_state.should_interrupt_tts(lane=lane)
                     if runtime_state is not None
                     else None
                 ),
@@ -363,13 +368,17 @@ def speak_text(
                 else:
                     print(f"[SPEECH] audio playback completed: {result.output_path}")
                 memory.append_note(f"SPOKE: {text}\nAUDIO: {result.output_path}\n")
+                print(f"[SPEECH] TTS callback end: lane={lane} result=played")
                 return True
             if playback.detail == "Audio playback interrupted." and runtime_state is not None:
+                print(f"[SPEECH] TTS callback failure: lane={lane} reason={runtime_state.tts_cancel_reason()}")
                 print(f"[SPEECH] audio playback interrupted: {runtime_state.tts_cancel_reason()}")
                 return False
+            print(f"[SPEECH] TTS callback failure: lane={lane} reason={playback.detail}")
             print(f"[SPEECH] audio playback failed: {playback.detail}")
             return False
 
+        print(f"[SPEECH] TTS callback failure: lane={lane} reason={result.detail}")
         print(f"[SPEECH] Piper request failed: {result.detail}")
         return False
     finally:
@@ -383,6 +392,7 @@ def speak_text_async(
     memory: MemoryService,
     runtime_state: RuntimeActivityState | None = None,
     autonomous: bool = False,
+    reply_lane: str = "user_reply",
 ) -> None:
     thread = threading.Thread(
         target=speak_text,
@@ -392,6 +402,7 @@ def speak_text_async(
             "memory": memory,
             "runtime_state": runtime_state,
             "autonomous": autonomous,
+            "reply_lane": reply_lane,
         },
         name="caelum-tts-output",
         daemon=True,
@@ -809,30 +820,41 @@ def emit_reply(
     runtime_state: RuntimeActivityState | None,
     autonomous: bool = False,
     async_tts: bool = False,
+    reply_lane: str | None = None,
 ) -> bool:
     normalized_mode = normalize_reply_mode(reply_mode)
+    lane = reply_lane or ("autonomous" if autonomous else "user_reply")
     runtime = runtime_state.snapshot() if runtime_state is not None else None
-    if autonomous and runtime is not None and (
-        runtime.user_speaking or runtime.mic_recording or runtime.transcribing or runtime.assistant_busy
+    print(f"[REPLY] mode decision: lane={lane} reply_mode={normalized_mode}")
+    if lane == "autonomous" and runtime is not None and (
+        runtime.user_speaking
+        or runtime.mic_recording
+        or runtime.transcribing
+        or runtime.assistant_generating
+        or runtime.assistant_speaking
     ):
         print("[REPLY] autonomous output suppressed: user/assistant activity active")
         return False
 
     if normalized_mode == "none":
+        print(f"[REPLY] selected output sink: none lane={lane}")
         print("[REPLY] suppressed: reply_mode=none")
         return True
 
     if normalized_mode in {"text", "adaptive"}:
         prefix = "[AUTONOMOUS]" if autonomous else "[ASSISTANT]"
+        print(f"[REPLY] selected output sink: text lane={lane}")
         print(f"{prefix} {text}")
         print(f"[REPLY] printed: reply_mode={normalized_mode}")
         if normalized_mode == "text":
             return True
 
     if normalized_mode in {"tts", "adaptive"}:
-        if runtime is not None and (runtime.user_speaking or runtime.mic_recording or runtime.transcribing):
+        if runtime is not None and (runtime.mic_recording or runtime.transcribing):
+            print(f"[REPLY] selected output sink: suppressed_tts lane={lane}")
             print("[REPLY] TTS suppressed: user speech/transcription active")
             return normalized_mode == "adaptive"
+        print(f"[REPLY] selected output sink: tts lane={lane}")
         if async_tts:
             speak_text_async(
                 text,
@@ -840,6 +862,7 @@ def emit_reply(
                 memory,
                 runtime_state=runtime_state,
                 autonomous=autonomous,
+                reply_lane=lane,
             )
             print(f"[REPLY] spoken: queued reply_mode={normalized_mode}")
             return True
@@ -849,6 +872,7 @@ def emit_reply(
             memory,
             runtime_state=runtime_state,
             autonomous=autonomous,
+            reply_lane=lane,
         )
         print(f"[REPLY] spoken: {str(spoken).lower()} reply_mode={normalized_mode}")
         return spoken or normalized_mode == "adaptive"
@@ -898,9 +922,11 @@ def run_live_chat_session(
             print("Ending live chat session.")
             break
 
+        response: str | None = None
         if runtime_state is not None:
-            runtime_state.set_assistant_busy(True)
+            runtime_state.begin_assistant_generating("text_chat")
         try:
+            print(f"[REPLY] generation start: lane=text_chat prompt={user_text!r}")
             response = ask_ollama(
                 prompt=user_text,
                 ollama=ollama,
@@ -928,19 +954,24 @@ def run_live_chat_session(
                 ),
                 emit_response=False,
             )
-            if response:
-                append_history(conversation_history, user_text, response)
-                emit_reply(
-                    response,
-                    reply_mode=active_reply_mode,
-                    piper=piper,
-                    memory=memory,
-                    runtime_state=runtime_state,
-                    async_tts=True,
-                )
         finally:
             if runtime_state is not None:
-                runtime_state.set_assistant_busy(False)
+                runtime_state.end_assistant_generating("text_chat")
+
+        if response:
+            print(f"[REPLY] model reply text: {response}")
+            append_history(conversation_history, user_text, response)
+            emit_reply(
+                response,
+                reply_mode=active_reply_mode,
+                piper=piper,
+                memory=memory,
+                runtime_state=runtime_state,
+                async_tts=True,
+                reply_lane="text_chat",
+            )
+        else:
+            print("[REPLY] suppressed: no generated response")
 
 
 def handle_live_speech(
@@ -969,7 +1000,12 @@ def handle_live_speech(
         return True
 
     print_transcript(speech)
+    print(f"[LISTEN] transcript received: {speech.text}")
     print(f"[LISTEN] transcript emitted: {speech.text}")
+    if runtime_state is not None:
+        runtime_state.set_mic_recording(False)
+        runtime_state.set_transcribing(False)
+        runtime_state.set_user_speaking(False)
     if speech.raw_text:
         memory.append_note(f"VOICE INPUT RAW: {speech.raw_text}\n")
     if speech.rewrite_log:
@@ -984,8 +1020,9 @@ def handle_live_speech(
 
     response: str | None = None
     if runtime_state is not None:
-        runtime_state.set_assistant_busy(True)
+        runtime_state.begin_assistant_generating("user_reply")
     try:
+        print(f"[REPLY] generation start: lane=user_reply prompt={speech.text!r}")
         response = ask_ollama(
             prompt=speech.text,
             ollama=ollama,
@@ -1017,10 +1054,11 @@ def handle_live_speech(
         )
     finally:
         if runtime_state is not None:
-            runtime_state.set_assistant_busy(False)
+            runtime_state.end_assistant_generating("user_reply")
 
     if response:
         print("[REPLY] generated")
+        print(f"[REPLY] model reply text: {response}")
         append_history(conversation_history, speech.text, response)
         emit_reply(
             response,
@@ -1029,6 +1067,7 @@ def handle_live_speech(
             memory=memory,
             runtime_state=runtime_state,
             async_tts=async_tts,
+            reply_lane="user_reply",
         )
     else:
         print("[REPLY] suppressed: no generated response")

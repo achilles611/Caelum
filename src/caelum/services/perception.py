@@ -34,7 +34,9 @@ class RuntimeSnapshot:
     transcribing: bool
     tts_playing: bool
     tts_cancel_requested: bool
-    assistant_busy: bool
+    assistant_state: str
+    assistant_generating: bool
+    assistant_speaking: bool
     last_user_speech_at: float
     last_tts_at: float
 
@@ -51,7 +53,7 @@ class RuntimeActivityState:
         self._tts_playing = False
         self._tts_cancel_requested = False
         self._tts_cancel_reason = ""
-        self._assistant_busy = False
+        self._assistant_state = "assistant_idle"
         self._last_user_speech_at = 0.0
         self._last_tts_at = 0.0
 
@@ -75,23 +77,40 @@ class RuntimeActivityState:
             if active:
                 self._request_tts_cancel_locked("transcription started")
 
-    def set_assistant_busy(self, active: bool) -> None:
+    def begin_assistant_generating(self, lane: str = "user_reply") -> None:
         with self._lock:
-            self._assistant_busy = active
+            self._set_assistant_state_locked("assistant_generating", lane)
+
+    def end_assistant_generating(self, lane: str = "user_reply") -> None:
+        with self._lock:
+            if self._assistant_state == "assistant_generating":
+                self._set_assistant_state_locked("assistant_idle", lane)
+
+    def begin_assistant_speaking(self, lane: str = "user_reply") -> None:
+        with self._lock:
+            self._set_assistant_state_locked("assistant_speaking", lane)
+
+    def end_assistant_speaking(self, lane: str = "user_reply") -> None:
+        with self._lock:
+            if self._assistant_state == "assistant_speaking":
+                self._set_assistant_state_locked("assistant_idle", lane)
 
     def mark_user_speech(self) -> None:
         with self._lock:
             self._last_user_speech_at = time.monotonic()
 
-    def try_begin_tts(self) -> bool:
+    def try_begin_tts(self, lane: str = "user_reply") -> bool:
         with self._lock:
-            if self._user_speaking or self._mic_recording or self._transcribing:
+            if self._mic_recording or self._transcribing:
+                return False
+            if lane != "user_reply" and self._user_speaking:
                 return False
             if self._tts_playing:
                 return False
             self._tts_cancel_requested = False
             self._tts_cancel_reason = ""
             self._tts_playing = True
+            self._set_assistant_state_locked("assistant_speaking", lane)
             return True
 
     def try_begin_autonomous_tts(self) -> str | None:
@@ -102,27 +121,37 @@ class RuntimeActivityState:
                 return "transcribing"
             if self._tts_playing:
                 return "TTS active"
-            if self._assistant_busy:
-                return "assistant active"
+            if self._assistant_state == "assistant_generating":
+                return "assistant generating"
+            if self._assistant_state == "assistant_speaking":
+                return "assistant speaking"
             self._tts_cancel_requested = False
             self._tts_cancel_reason = ""
             self._tts_playing = True
+            self._set_assistant_state_locked("assistant_speaking", "autonomous")
             return None
 
-    def wait_begin_tts(self) -> None:
+    def wait_begin_tts(self, lane: str = "user_reply") -> None:
         with self._tts_available:
             while self._tts_playing:
                 self._tts_available.wait(timeout=0.1)
             self._tts_cancel_requested = False
             self._tts_cancel_reason = ""
             self._tts_playing = True
+            self._set_assistant_state_locked("assistant_speaking", lane)
 
     def request_tts_cancel(self, reason: str) -> None:
         with self._lock:
             self._request_tts_cancel_locked(reason)
 
-    def should_interrupt_tts(self) -> bool:
+    def should_interrupt_tts(self, lane: str = "autonomous") -> bool:
         with self._lock:
+            if lane == "user_reply":
+                return bool(
+                    self._tts_cancel_requested
+                    or self._mic_recording
+                    or self._transcribing
+                )
             return bool(
                 self._tts_cancel_requested
                 or self._user_speaking
@@ -148,6 +177,8 @@ class RuntimeActivityState:
             self._tts_cancel_requested = False
             self._tts_cancel_reason = ""
             self._last_tts_at = time.monotonic()
+            if self._assistant_state == "assistant_speaking":
+                self._set_assistant_state_locked("assistant_idle", "tts")
             self._tts_available.notify_all()
 
     def snapshot(self) -> RuntimeSnapshot:
@@ -158,7 +189,9 @@ class RuntimeActivityState:
                 transcribing=self._transcribing,
                 tts_playing=self._tts_playing,
                 tts_cancel_requested=self._tts_cancel_requested,
-                assistant_busy=self._assistant_busy,
+                assistant_state=self._assistant_state,
+                assistant_generating=self._assistant_state == "assistant_generating",
+                assistant_speaking=self._assistant_state == "assistant_speaking",
                 last_user_speech_at=self._last_user_speech_at,
                 last_tts_at=self._last_tts_at,
             )
@@ -168,6 +201,16 @@ class RuntimeActivityState:
             return
         self._tts_cancel_requested = True
         self._tts_cancel_reason = reason
+
+    def _set_assistant_state_locked(self, new_state: str, lane: str) -> None:
+        if self._assistant_state == new_state:
+            return
+        old_state = self._assistant_state
+        self._assistant_state = new_state
+        if new_state == "assistant_idle":
+            print(f"[STATE] assistant state exit: {old_state} lane={lane}")
+        else:
+            print(f"[STATE] assistant state enter: {new_state} lane={lane}")
 
 
 @dataclass(frozen=True)
@@ -794,7 +837,7 @@ class AudioStateMonitor:
         with self._lock:
             if speech_energy:
                 self._last_speech_energy_at = now
-                if runtime.assistant_busy and not self._speech_energy_active:
+                if runtime.assistant_generating and not self._speech_energy_active:
                     self._speech_energy_active = True
                     self.runtime_state.set_user_speaking(True)
                 return
@@ -1081,8 +1124,11 @@ class AutonomousSpeechScheduler:
         if runtime.transcribing:
             self._log_blocked(f"trigger={candidate.trigger.name} reason=transcribing")
             return
-        if runtime.assistant_busy:
-            self._log_blocked(f"trigger={candidate.trigger.name} reason=assistant active")
+        if runtime.assistant_generating:
+            self._log_blocked(f"trigger={candidate.trigger.name} reason=assistant generating")
+            return
+        if runtime.assistant_speaking:
+            self._log_blocked(f"trigger={candidate.trigger.name} reason=assistant speaking")
             return
         if runtime.tts_playing:
             self._log_blocked(f"trigger={candidate.trigger.name} reason=TTS active")
@@ -1199,7 +1245,13 @@ class AutonomousSpeechScheduler:
     def _should_follow_up(self, state: EventState, runtime: RuntimeSnapshot) -> bool:
         if self._social_state not in {"noticed_user", "engaging_user", "awaiting_reply", "cooldown"}:
             return False
-        if runtime.user_speaking or runtime.mic_recording or runtime.transcribing or runtime.assistant_busy:
+        if (
+            runtime.user_speaking
+            or runtime.mic_recording
+            or runtime.transcribing
+            or runtime.assistant_generating
+            or runtime.assistant_speaking
+        ):
             return False
         if self._follow_up_count >= self.settings.autonomous_max_follow_ups:
             return False
