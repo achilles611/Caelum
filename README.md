@@ -1,4 +1,4 @@
-# Caelum
+﻿# Caelum
 
 This repository is a starter kit for building a private, offline-first AI assistant on your own hardware.
 
@@ -20,10 +20,10 @@ The initial design assumes:
 
 ## What It Does Not Do Yet
 
-- Capture from your webcam or Pi camera
+- Run a Pi-side camera publisher
 - Sync files across machines
 - Run as a persistent background assistant service
-- Support wake-word activation
+- Run a dedicated low-power wake-word engine
 
 Those are the next implementation steps after the foundation is in place.
 
@@ -57,6 +57,8 @@ python -m src.caelum.main --talk
 python -m src.caelum.main --chat-live
 python -m src.caelum.main --chat-live --speak-response
 python -m src.caelum.main --talk-live
+python -m src.caelum.main --talk-live --listen-mode vad --reply-mode text
+python -m src.caelum.main --talk-live --listen-mode wakeword --reply-mode tts
 python -m src.caelum.main --record-voice-training
 python -m src.caelum.main --analyze-voice-training
 python -m src.caelum.main --capture-task "Wire in webcam later"
@@ -72,6 +74,7 @@ caelum --ask "Help me plan my next build step"
 caelum --verbose --ask "Go deep on this"
 caelum --symbolic --ask "Speak symbolically about balance"
 caelum --chat-live --speak-response
+caelum --talk-live --voice-replies off
 caelum --show-memory
 caelum --record-voice-training
 caelum --analyze-voice-training
@@ -185,7 +188,7 @@ For faster voice interactions, the talk loop uses the configured voice model rat
 
 ## Voice Input
 
-Caelum now supports offline push-to-talk speech input using `whisper.cpp`.
+Caelum supports offline speech input using `whisper.cpp`. Live voice mode now defaults to autonomous VAD monitoring, so `--talk-live` listens continuously and sends completed speech segments directly into the assistant loop without waiting for Enter.
 
 Useful commands:
 
@@ -195,6 +198,14 @@ python -m src.caelum.main --listen
 python -m src.caelum.main --talk
 python -m src.caelum.main --chat-live
 python -m src.caelum.main --talk-live
+python -m src.caelum.main --talk-live --listen-mode push
+python -m src.caelum.main --talk-live --listen-mode wakeword
+python -m src.caelum.main --talk-live --listen-mode vad
+python -m src.caelum.main --talk-live --reply-mode none
+python -m src.caelum.main --talk-live --reply-mode text
+python -m src.caelum.main --talk-live --reply-mode tts
+python -m src.caelum.main --talk-live --reply-mode adaptive
+python -m src.caelum.main --talk-live --voice-replies off
 ```
 
 `--listen` records one microphone turn and prints the transcript.
@@ -205,7 +216,22 @@ python -m src.caelum.main --talk-live
 
 `--chat-live --speak-response` keeps the typed conversation open and speaks each assistant reply through Piper.
 
-`--talk-live` keeps an ongoing push-to-talk voice conversation open until you say `goodbye Caelum`, `exit`, or stop the program.
+`--talk-live` keeps an ongoing voice conversation open until you say `goodbye Caelum`, `exit`, or stop the program.
+
+Listen modes:
+
+- `push` / `push_to_talk`: manual Enter-to-record behavior
+- `wakeword` / `wake_word`: continuous VAD capture, only emitting transcripts that include the configured wake word
+- `vad` / `vad_continuous`: continuous VAD capture, emitting every accepted speech segment
+
+Reply modes:
+
+- `none`: generate the assistant reply and store it, but do not print or speak it
+- `text`: print the assistant reply only
+- `tts`: speak the assistant reply through Piper
+- `adaptive`: print the reply and queue optional Piper speech when runtime arbitration allows it
+
+`--voice-replies on|off` is a compatibility alias for quickly mapping voice output to `tts` or `text`.
 
 The current default `whisper.cpp` runtime and model paths are configured in:
 
@@ -216,13 +242,81 @@ The current live config uses:
 - `tools/whisper.cpp/Release/whisper-cli.exe`
 - `data/whisper.cpp/ggml-base.en.bin`
 
-Caelum records microphone audio to a temporary WAV, passes it to `whisper-cli`, and uses the transcript for the assistant reply.
+Caelum records microphone audio to a temporary WAV, passes it to `whisper-cli`, and uses the transcript for the assistant reply. In live VAD and wake-word modes, microphone start/stop, VAD start/end, wake-word detection, transcript emission, reply generation, and reply output decisions are logged to the console.
 
 The live config also supports `whisper_cpp.initial_prompt` and `whisper_cpp.corrections`, which are useful for assistant-name recovery and other likely transcription fixes. The current config biases recognition toward `Caelum`, `Joseph`, and `Shy`, and rewrites common assistant-name mishears such as `Caleb` and `Kayla` back to `Caelum`.
 
 It also supports `whisper_cpp.generated_corrections_path`, which lets Caelum load extra corrections generated from your own recorded voice samples.
 
 For ambiguous domain words, the live config also supports `whisper_cpp.contextual_confusions`. These rules are intentionally narrow: they score only a small token window around an ambiguous word, require a minimum score, require a winning margin, and log each contextual rewrite so you can audit what changed.
+
+## Perception Sidecar
+
+Live sessions can now start an additive perception sidecar. It does not replace the existing STT, TTS, or chat loop.
+
+The sidecar includes:
+
+- `WebcamCaptureManager`: threaded OpenCV webcam capture near 12 FPS
+- `VisionContextManager`: periodic Ollama vision state inference using `llava` by default
+- `AudioStateMonitor`: lightweight state and RMS change from the existing push-to-talk buffer
+- `EventEngine`: parametric triggers over normalized audio, vision, and engagement signals
+- `AutonomousSpeechScheduler`: model-generated short speech gated by user speech, transcription, assistant activity, confidence, and cooldown arbitration
+
+The top-level `perception:` block in `config/assistant.yaml` controls:
+
+- `ENABLE_VISION_INPUT`
+- `ENABLE_AUDIO_INPUT`
+- `ENABLE_AUTONOMOUS_MODE`
+- `FRAME_INTERVAL_SEC`
+- `VISION_INTERVAL_SEC`
+- `AUTONOMOUS_COOLDOWN_SEC`
+- `IDLE_TIMEOUT_SEC`
+- `CAMERA_INDEX`
+- `VISION_MODEL`
+- `AUDIO_CHANGE_RMS_DELTA`
+- `ENGAGEMENT_WINDOW`
+- `LOW_ENGAGEMENT_THRESHOLD`
+- `HIGH_ENGAGEMENT_THRESHOLD`
+- `AUTONOMOUS_SPEECH_MODEL`
+
+Run a live session to use it:
+
+```powershell
+python -m src.caelum.main --talk-live
+python -m src.caelum.main --chat-live --speak-response
+```
+
+Install the webcam dependency and pull a vision model first:
+
+```powershell
+pip install -r requirements.txt
+ollama pull llava
+```
+
+Useful logs look like:
+
+- `[VISION] person sitting at desk engagement=thinking mood=focused`
+- `[EVENT] likely_looking_at_camera = true`
+- `[EVENT] engagement = steady (0.42)`
+- `[SPEECH] blocked: mic active`
+- `[SPEECH] fired: The room changed, and so did your attention.`
+
+If the webcam, OpenCV, audio state, or vision model is unavailable, that layer disables itself and the live STT/TTS path continues.
+
+Prompt injection now uses a compact structured block instead of a loose sentence:
+
+```text
+[PERCEPTION CONTEXT]
+User presence: true
+User speaking: false
+User silent: true
+Looking at camera: true
+Engagement: steady (0.42)
+Recent activity: sitting still
+Visual summary: A person sits at a desk facing the camera.
+Audio change: false
+Audio RMS: 0.012
+```
 
 ## Voice Training
 
@@ -328,7 +422,7 @@ In practice, this means Caelum should stay local, avoid recruiting other agents 
 1. Validate the live headset voice loop end to end
 2. Expand project indexing into richer retrieval and long-term memory
 3. Add a persistent desktop or tray mode for background use
-4. Add OpenCV capture for the 4K webcam
+4. Tune perception thresholds against the 4K webcam
 5. Add a small Pi-side camera publisher for the Raspberry Pi stream
 6. Add a project dashboard and deeper task workflow layer
 

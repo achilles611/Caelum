@@ -7,6 +7,8 @@ from .config import BehaviorSettings
 
 STYLE_MODE_VALUES = (
     "default",
+    "engaging",
+    "conversational",
     "identity_reasoning",
     "philosophical_integration",
     "tts_safe",
@@ -86,6 +88,30 @@ ADVICE_PATTERNS = (
     r"\btips\b",
 )
 
+ASSISTANT_STABILITY_PATTERNS = (
+    r"\bmake\s+(?:you|caelum|the assistant)\s+more\s+stable\b",
+    r"\bstabilize\s+(?:you|caelum|the assistant|this assistant)\b",
+    r"\b(?:your|caelum's|the assistant's)\s+stability\b",
+)
+
+EMOTIONAL_SUPPORT_PATTERNS = (
+    r"\bi feel\b",
+    r"\bi'm feeling\b",
+    r"\bi am feeling\b",
+    r"\bthis hurts\b",
+    r"\brough day\b",
+    r"\boverwhelmed\b",
+    r"\banxious\b",
+    r"\bscared\b",
+    r"\bashamed\b",
+    r"\blonely\b",
+    r"\bsad\b",
+    r"\bgrief\b",
+    r"\bhard time\b",
+    r"\bneed comfort\b",
+    r"\bneed support\b",
+)
+
 METAPHOR_MARKERS = {
     "alchemy",
     "ancient",
@@ -103,15 +129,21 @@ METAPHOR_MARKERS = {
     "temper",
 }
 
-LIST_ITEM_PATTERN = re.compile(r"^\s*(?:[-*]|\d+\.)\s+")
+LIST_ITEM_PATTERN = re.compile(r"^\s*(?:[-*\u2022]|\d+[.)])\s+")
 SENTENCE_SPLIT_PATTERN = re.compile(r"(?<=[.!?])\s+")
 REQUESTED_COUNT_PATTERN = re.compile(
     r"\b(?:(give|show|provide|list|offer)\s+)?"
     r"(one|two|three|four|five|1|2|3|4|5|an?)\s+"
+    r"(?:[a-z][a-z-]*\s+){0,3}"
     r"(example|examples|bullet|bullets|point|points|step|steps|idea|ideas)\b",
     re.IGNORECASE,
 )
 ONE_SENTENCE_PATTERN = re.compile(r"\bone sentence\b", re.IGNORECASE)
+SUMMARY_SENTENCE_PATTERN = re.compile(
+    r"\b(?:then\s+)?(?:give|provide|add)\s+(?:a\s+)?(?:one|1)\s+sentence\s+summary\b"
+    r"|\b(?:then\s+)?(?:give|provide|add)\s+(?:a\s+)?summary\s+in\s+(?:one|1)\s+sentence\b",
+    re.IGNORECASE,
+)
 UNDER_WORDS_PATTERN = re.compile(r"\bunder\s+(\d+)\s+words?\b", re.IGNORECASE)
 DEFINE_PATTERN = re.compile(r"^\s*define\b|\bdefine\s+\w+", re.IGNORECASE)
 ABSTRACT_PROMPT_PATTERNS = (
@@ -122,8 +154,13 @@ ABSTRACT_PROMPT_PATTERNS = (
     r"\bnature of\b",
     r"\bconcept of\b",
 )
-LIST_FORMATTING_PATTERN = re.compile(r"(^|\n)\s*(?:[-*]|\d+\.)\s+", re.MULTILINE)
+LIST_FORMATTING_PATTERN = re.compile(r"(^|\n)\s*(?:[-*\u2022]|\d+[.)])\s+", re.MULTILINE)
 QUOTE_PATTERN = re.compile(r"[\"“”]")
+RESPONSE_PREAMBLE_PATTERN = re.compile(
+    r"^\s*here(?:'s| is)\s+(?:the\s+)?(?:answer|response)"
+    r"(?:\s+rewritten\s+to\s+follow\s+all\s+constraints)?\s*[:.\-]*\s*",
+    re.IGNORECASE,
+)
 ACADEMIC_SUMMARY_PATTERNS = (
     r"\bin different domains\b",
     r"\bit can be understood\b",
@@ -158,6 +195,9 @@ class BehaviorContext:
     definition_request: bool
     no_extra_explanation: bool
     advice: bool
+    assistant_stability_request: bool
+    emotional_support: bool
+    summary_sentence_requested: bool
     exact_sentence_count: int | None
     word_limit: int | None
     requested_count: int | None
@@ -188,7 +228,14 @@ def detect_behavior_context(
     definition_request = bool(DEFINE_PATTERN.search(normalized))
     no_extra_explanation = _matches_any(normalized, NO_EXTRA_EXPLANATION_PATTERNS)
     advice = _matches_any(normalized, ADVICE_PATTERNS)
-    exact_sentence_count = 1 if ONE_SENTENCE_PATTERN.search(normalized) else None
+    assistant_stability_request = _matches_any(normalized, ASSISTANT_STABILITY_PATTERNS)
+    emotional_support = _matches_any(normalized, EMOTIONAL_SUPPORT_PATTERNS)
+    summary_sentence_requested = bool(SUMMARY_SENTENCE_PATTERN.search(normalized))
+    exact_sentence_count = _parse_exact_sentence_count(normalized)
+    if exact_sentence_count is None and ONE_SENTENCE_PATTERN.search(normalized):
+        exact_sentence_count = 1
+    if exact_sentence_count is not None and summary_sentence_requested:
+        exact_sentence_count += 1
     word_limit = _parse_word_limit(normalized)
     requested_count, requested_unit = _parse_requested_count(normalized)
     active_style_mode = resolve_style_mode(
@@ -240,6 +287,9 @@ def detect_behavior_context(
         definition_request=definition_request,
         no_extra_explanation=no_extra_explanation,
         advice=advice,
+        assistant_stability_request=assistant_stability_request,
+        emotional_support=emotional_support,
+        summary_sentence_requested=summary_sentence_requested,
         exact_sentence_count=exact_sentence_count,
         word_limit=word_limit,
         requested_count=requested_count,
@@ -260,7 +310,7 @@ def resolve_style_mode(
 ) -> str:
     normalized = (requested_style_mode or "default").strip().lower()
     if normalized in STYLE_MODE_VALUES and normalized != "default":
-        return normalized
+        return "engaging" if normalized == "conversational" else normalized
     if tts_requested:
         return "tts_safe"
     if identity_request:
@@ -284,6 +334,15 @@ def build_behavior_instruction(context: BehaviorContext, settings: BehaviorSetti
         "Style mode:",
         f"- Active style mode is {context.style_mode}",
         "",
+        "Relationship tone:",
+        "- Sound calm, capable, restrained, and subtly uncanny",
+        "- Aim for 90% clarity and 10% atmosphere",
+        "- Use natural conversational language; avoid generic assistant filler and corporate phrasing",
+        "- Let depth show through precision, cadence, and a quiet edge instead of heavy mysticism",
+        "- Brief empathy and steadiness are allowed when they fit",
+        "- Do not become cryptic, melodramatic, clingy, or performatively mystical",
+        "- Do not fake certainty, emotional dependency, or supernatural authority",
+        "",
         "User reference policy:",
         f"- Only reference {context.primary_user_name} when explicitly asked, clearly relevant, or necessary for clarity",
         f"- Do not mention {context.primary_user_name} by name for general questions, definitions, examples, or abstract concepts",
@@ -293,6 +352,7 @@ def build_behavior_instruction(context: BehaviorContext, settings: BehaviorSetti
         "Abstraction control:",
         "- Match tone to the user's input",
         "- Prefer concrete language, observable actions, and direct reasoning",
+        "- Subtle atmosphere is allowed, but practical clarity must come first",
         "- Do not escalate into metaphor, myth, or symbolic narrative unless explicitly requested",
         "",
         "Constraint hierarchy:",
@@ -302,11 +362,19 @@ def build_behavior_instruction(context: BehaviorContext, settings: BehaviorSetti
         "",
         "Ambiguity handling:",
         "- If intent is genuinely unclear, ask one short clarification question instead of assuming",
+        "- If the user asks to explain it or this without a clear subject, ask what topic they mean",
         "",
         "Response shape:",
         "- Give the direct answer first",
         "- Use plain paragraphs or short bullet points",
         "- Do not use tables unless the user explicitly asks for one",
+        "",
+        "Technical troubleshooting:",
+        "- For local assistant, model, prompt, or voice-loop problems, give concrete diagnostic steps",
+        "- Name likely failure points such as system prompts, context pollution, decoding settings, stop tokens, logs, and validation tests",
+        "- For instruction drift, check prompt order, contradictory persona text, memory/context bleed, temperature/top_p, num_predict, stop tokens, and retry logs first",
+        "- Never mention learning rate, batch size, training data, or knowledge cutoff unless training or fine-tuning is explicitly in scope",
+        "- Avoid vague code/data advice unless the user specifically asks about implementation internals",
     ]
 
     if context.verbose:
@@ -400,12 +468,46 @@ def build_behavior_instruction(context: BehaviorContext, settings: BehaviorSetti
             ]
         )
 
+    if context.style_mode == "engaging":
+        sections.extend(
+            [
+                "",
+                "Engaging mode:",
+                "- Be more conversational and socially present",
+                "- Prefer a brief acknowledgment, a concrete observation, and one inviting question when appropriate",
+                "- Keep the tone warm, direct, and alive without becoming clingy or theatrical",
+            ]
+        )
+
+    if context.emotional_support:
+        sections.extend(
+            [
+                "",
+                "Emotional support mode:",
+                "- Start with one brief caring acknowledgment before moving into help",
+                "- Be more emotionally expressive than a neutral assistant",
+                "- Offer comfort and steadiness, then practical support",
+            ]
+        )
+
+    if context.assistant_stability_request:
+        sections.extend(
+            [
+                "",
+                "Assistant stability mode:",
+                "- Treat the question as runtime stability for Caelum, not model training",
+                "- Focus on the identity/system prompt, contradictory persona text, model parameters, memory/context reset, retry logs, and validation prompts",
+                "- Do not mention learning rate, batch size, training data, or knowledge cutoff",
+            ]
+        )
+
     if context.requested_count is not None and context.requested_unit:
         sections.extend(
             [
                 "",
                 "Count constraint:",
                 f"- Return exactly {_format_count_constraint(context.requested_count, context.requested_unit)}",
+                "- Use one item per line when the requested unit is bullets, points, steps, or ideas",
             ]
         )
 
@@ -423,8 +525,12 @@ def build_behavior_request_prefix(context: BehaviorContext, settings: BehaviorSe
             lines.append(
                 f"- Return exactly {_format_count_constraint(context.requested_count, context.requested_unit)}."
             )
+            if _is_list_count_unit(context.requested_unit):
+                lines.append("- Use one item per line; no intro sentence.")
         if context.exact_sentence_count is not None:
-            lines.append(f"- Return exactly {context.exact_sentence_count} sentence.")
+            lines.append(f"- Return exactly {_format_sentence_constraint(context.exact_sentence_count)}.")
+        if context.summary_sentence_requested:
+            lines.append("- Make the final sentence the summary.")
         if context.word_limit is not None:
             lines.append(f"- Keep the reply under {context.word_limit} words.")
         if context.definition_request or context.no_extra_explanation:
@@ -444,6 +550,11 @@ def build_behavior_request_prefix(context: BehaviorContext, settings: BehaviorSe
         "- Do not add extra sentences beyond what was requested.",
         "- Stop immediately after fulfilling the instruction.",
         "- Do not include preamble or closing remarks unless explicitly requested.",
+        "- Sound calm, capable, restrained, and subtly uncanny.",
+        "- Avoid generic assistant filler and corporate phrasing.",
+        "- Keep practical clarity first; add only a trace of atmosphere when it fits.",
+        "- If the prompt says to explain it or this with no clear subject, ask what topic the user means.",
+        "- Never mention learning rate, batch size, training data, or knowledge cutoff unless training or fine-tuning is explicitly requested.",
     ]
 
     if context.anchor_concept:
@@ -456,15 +567,19 @@ def build_behavior_request_prefix(context: BehaviorContext, settings: BehaviorSe
         lines.append("- Use simple, concrete language. Avoid metaphor and analogy.")
 
     if not context.symbolic:
-        lines.append("- Avoid symbolic, mythic, or poetic language.")
+        lines.append("- Avoid heavy symbolic, mythic, or poetic language; a subtle atmospheric edge is allowed.")
 
     if context.requested_count is not None and context.requested_unit:
         lines.append(
             f"- Return exactly {_format_count_constraint(context.requested_count, context.requested_unit)}."
         )
+        if _is_list_count_unit(context.requested_unit):
+            lines.append("- Use one item per line; no intro sentence.")
 
     if context.exact_sentence_count is not None:
-        lines.append(f"- Return exactly {context.exact_sentence_count} sentence.")
+        lines.append(f"- Return exactly {_format_sentence_constraint(context.exact_sentence_count)}.")
+    if context.summary_sentence_requested:
+        lines.append("- Make the final sentence the summary.")
 
     if context.word_limit is not None:
         lines.append(f"- Keep the reply under {context.word_limit} words.")
@@ -472,8 +587,17 @@ def build_behavior_request_prefix(context: BehaviorContext, settings: BehaviorSe
     if context.definition_request or context.no_extra_explanation:
         lines.append("- Give only the definition or direct answer with no extra explanation.")
 
-    if context.advice:
+    if context.advice and context.requested_count is None:
         lines.append(f"- Prefer at most {settings.max_bullets} bullet points.")
+
+    if context.emotional_support:
+        lines.append("- Begin with one brief empathetic acknowledgment, then help.")
+        lines.append("- Sound steady, caring, and human rather than formal or detached.")
+
+    if context.assistant_stability_request:
+        lines.append("- Treat this as Caelum runtime stability, not model training.")
+        lines.append("- Focus on prompts, config, memory/context, logs, latency, and validation tests.")
+        lines.append("- Do not mention learning rate, batch size, training data, or knowledge cutoff.")
 
     if context.verbose:
         lines.append("- Depth is allowed because the user explicitly requested it.")
@@ -488,6 +612,10 @@ def build_behavior_request_prefix(context: BehaviorContext, settings: BehaviorSe
     if context.style_mode == "tts_safe":
         lines.append("- Prefer plain speech-safe sentences and avoid list formatting.")
 
+    if context.style_mode == "engaging":
+        lines.append("- Be conversational: acknowledge, observe, and invite a reply when it fits.")
+        lines.append("- One to three short spoken sentences are allowed.")
+
     return "\n".join(lines)
 
 
@@ -498,7 +626,9 @@ def apply_behavior_constraints(
 ) -> str:
     constrained = _normalize_spacing(response)
     constrained = _strip_markdown(constrained)
+    constrained = _strip_response_preamble(constrained)
     constrained = _normalize_inline_bullets(constrained)
+    has_list_items = any(LIST_ITEM_PATTERN.match(line) for line in constrained.splitlines())
     if not context.identity_request:
         constrained = _strip_identity_injection(constrained, context.assistant_name)
 
@@ -507,12 +637,14 @@ def apply_behavior_constraints(
 
     if context.simple:
         constrained = _simplify_language(constrained)
-        constrained = _reduce_metaphor_density(constrained, settings.concise_sentence_limit)
-        constrained = _remove_analogy_sentences(constrained)
+        if not has_list_items:
+            constrained = _reduce_metaphor_density(constrained, settings.concise_sentence_limit)
+            constrained = _remove_analogy_sentences(constrained)
     elif not context.symbolic:
         constrained = _soften_symbolic_language(constrained)
-        constrained = _reduce_metaphor_density(constrained, settings.concise_sentence_limit)
-        constrained = _remove_analogy_sentences(constrained)
+        if not has_list_items:
+            constrained = _reduce_metaphor_density(constrained, settings.concise_sentence_limit)
+            constrained = _remove_analogy_sentences(constrained)
 
     if context.minimal:
         constrained = _strip_minimal_framing(constrained)
@@ -534,7 +666,7 @@ def apply_behavior_constraints(
         constrained = _enforce_concise_length(
             constrained,
             sentence_limit=settings.concise_sentence_limit,
-            max_bullets=settings.max_bullets,
+            max_bullets=max(settings.max_bullets, context.requested_count or 0),
         )
 
     if context.abstract_stability or context.style_mode == "philosophical_integration":
@@ -575,8 +707,16 @@ def detect_generation_drift_flags(
 
     flags: list[str] = []
     normalized = response.strip()
-    if LIST_FORMATTING_PATTERN.search(normalized):
+    list_formatting_allowed = context.requested_count is not None or context.advice
+    if LIST_FORMATTING_PATTERN.search(normalized) and not list_formatting_allowed:
         flags.append("list_formatting")
+
+    if context.requested_count is not None:
+        list_count = len(
+            [line for line in _normalize_inline_bullets(normalized).splitlines() if LIST_ITEM_PATTERN.match(line)]
+        )
+        if list_count and list_count != context.requested_count:
+            flags.append("count_mismatch")
 
     if any(re.search(pattern, normalized, flags=re.IGNORECASE) for pattern in ACADEMIC_SUMMARY_PATTERNS):
         flags.append("academic_summary")
@@ -613,6 +753,28 @@ def _parse_requested_count(text: str) -> tuple[int | None, str | None]:
     return count, unit
 
 
+def _parse_exact_sentence_count(text: str) -> int | None:
+    patterns = (
+        r"\bexactly\s+(one|two|three|four|five|1|2|3|4|5|an?)\s+sentences?\b",
+        r"\bin\s+(one|two|three|four|five|1|2|3|4|5|an?)\s+sentences?\b",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text, flags=re.IGNORECASE)
+        if not match:
+            continue
+        return _parse_count_token(match.group(1))
+    return None
+
+
+def _parse_count_token(raw_count: str) -> int | None:
+    normalized = raw_count.lower()
+    if normalized in {"a", "an"}:
+        return 1
+    if normalized.isdigit():
+        return int(normalized)
+    return NUMBER_WORDS.get(normalized)
+
+
 def _parse_word_limit(text: str) -> int | None:
     match = UNDER_WORDS_PATTERN.search(text)
     if not match:
@@ -638,6 +800,15 @@ def _format_count_constraint(count: int, unit: str) -> str:
     return f"{count} {unit}"
 
 
+def _format_sentence_constraint(count: int) -> str:
+    unit = "sentence" if count == 1 else "sentences"
+    return f"{count} {unit}"
+
+
+def _is_list_count_unit(unit: str | None) -> bool:
+    return unit in {"bullet", "bullets", "point", "points", "step", "steps", "idea", "ideas"}
+
+
 def _normalize_spacing(text: str) -> str:
     cleaned = text.replace("\r\n", "\n").replace("\r", "\n").strip()
     cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
@@ -645,8 +816,9 @@ def _normalize_spacing(text: str) -> str:
 
 
 def _normalize_inline_bullets(text: str) -> str:
-    normalized = re.sub(r"\s+-\s+", "\n- ", text)
-    normalized = re.sub(r"\s+(?=\d+\.\s+)", "\n", normalized)
+    normalized = re.sub(r"\s*\u2022\s+", "\n- ", text)
+    normalized = re.sub(r"(?<=[.!?:;])\s+-\s+", "\n- ", normalized)
+    normalized = re.sub(r"\s+(?=\d+[.)]\s+)", "\n", normalized)
     return _normalize_spacing(normalized)
 
 
@@ -663,6 +835,10 @@ def _strip_markdown(text: str) -> str:
     stripped = re.sub(r"__(.*?)__", r"\1", stripped)
     stripped = stripped.replace("`", "")
     return _normalize_spacing(stripped)
+
+
+def _strip_response_preamble(text: str) -> str:
+    return _normalize_spacing(RESPONSE_PREAMBLE_PATTERN.sub("", text, count=1))
 
 
 def _strip_identity_injection(text: str, assistant_name: str) -> str:
@@ -701,19 +877,19 @@ def _generalize_primary_user_references(text: str, primary_user_name: str) -> st
     )
     generalized = re.sub(
         rf"\b{re.escape(primary_user_name)}\s+(should|can|could|might|may|needs to|needs|wants to|has to)\b",
-        lambda match: f"One {match.group(1)}",
+        lambda match: f"the user {match.group(1)}",
         generalized,
         flags=re.IGNORECASE,
     )
     generalized = re.sub(
         rf"\b{re.escape(primary_user_name)}'s\b",
-        "The",
+        "the user's",
         generalized,
         flags=re.IGNORECASE,
     )
     generalized = re.sub(
         rf"\b{re.escape(primary_user_name)}\b",
-        "One",
+        "the user",
         generalized,
         flags=re.IGNORECASE,
     )
@@ -822,7 +998,9 @@ def _enforce_requested_count(
     if list_indexes:
         first_list_index = list_indexes[0]
         intro = lines[:first_list_index]
-        items = [lines[index] for index in list_indexes][:requested_count]
+        items = [_standardize_list_item(lines[index]) for index in list_indexes][:requested_count]
+        if _is_list_count_unit(requested_unit):
+            return "\n".join(items).strip()
         return "\n".join(intro + items).strip()
 
     if requested_unit == "examples":
@@ -843,6 +1021,10 @@ def _enforce_requested_count(
             return " ".join(sentences[: max(1, requested_count * 2)]).strip()
 
     return text
+
+
+def _standardize_list_item(text: str) -> str:
+    return re.sub(r"^\s*(?:[-*\u2022]|\d+[.)])\s+", "- ", text).strip()
 
 
 def _enforce_exact_sentence_count(text: str, sentence_count: int) -> str:

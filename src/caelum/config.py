@@ -25,6 +25,38 @@ class BehaviorSettings:
     max_bullets: int = 3
 
 
+@dataclass(frozen=True)
+class PerceptionSettings:
+    enable_vision_input: bool = True
+    enable_audio_input: bool = True
+    enable_autonomous_mode: bool = True
+    autonomous_debug: bool = False
+    autonomous_relax_weak_speech: bool = False
+    autonomous_global_cooldown_sec: float = 5.0
+    frame_interval_sec: float = 1.0 / 12.0
+    vision_interval_sec: float = 6.0
+    autonomous_cooldown_sec: float = 18.0
+    autonomous_follow_up_cooldown_sec: float = 7.0
+    autonomous_follow_up_window_sec: float = 35.0
+    autonomous_max_follow_ups: int = 2
+    idle_timeout_sec: float = 20.0
+    sustained_eye_contact_sec: float = 2.5
+    camera_index: int = 0
+    vision_model: str = "llava"
+    vision_timeout_sec: int = 45
+    vision_max_sentences: int = 2
+    event_evaluation_interval_sec: float = 1.0
+    visual_change_threshold: float = 10.0
+    audio_change_rms_delta: float = 0.05
+    audio_energy_speech_threshold: float = 0.025
+    audio_change_window_sec: float = 3.0
+    engagement_window: int = 20
+    low_engagement_threshold: float = 0.25
+    high_engagement_threshold: float = 0.70
+    autonomous_speech_model: str = ""
+    autonomous_speech_timeout_sec: int = 30
+
+
 def _to_int(value: Any) -> int | None:
     if value in ("", None):
         return None
@@ -35,6 +67,14 @@ def _to_float(value: Any) -> float | None:
     if value in ("", None):
         return None
     return float(value)
+
+
+def _to_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
 
 
 def _to_string_map(value: Any) -> dict[str, str]:
@@ -103,6 +143,46 @@ class AssistantConfig:
             symbolic_max_tokens=int(behavior.get("symbolic_max_tokens", 420)),
             concise_sentence_limit=int(behavior.get("concise_sentence_limit", 6)),
             max_bullets=int(behavior.get("max_bullets", 3)),
+        )
+
+    @property
+    def perception_settings(self) -> PerceptionSettings:
+        perception = self.raw.get("perception", {})
+        if not isinstance(perception, dict):
+            perception = {}
+
+        def value(name: str, default: Any) -> Any:
+            return perception.get(name, perception.get(name.lower(), default))
+
+        return PerceptionSettings(
+            enable_vision_input=_to_bool(value("ENABLE_VISION_INPUT", True)),
+            enable_audio_input=_to_bool(value("ENABLE_AUDIO_INPUT", True)),
+            enable_autonomous_mode=_to_bool(value("ENABLE_AUTONOMOUS_MODE", True)),
+            autonomous_debug=_to_bool(value("AUTONOMOUS_DEBUG", False)),
+            autonomous_relax_weak_speech=_to_bool(value("AUTONOMOUS_RELAX_WEAK_SPEECH", False)),
+            autonomous_global_cooldown_sec=float(value("AUTONOMOUS_GLOBAL_COOLDOWN_SEC", 5.0)),
+            frame_interval_sec=float(value("FRAME_INTERVAL_SEC", 1.0 / 12.0)),
+            vision_interval_sec=float(value("VISION_INTERVAL_SEC", 6.0)),
+            autonomous_cooldown_sec=float(value("AUTONOMOUS_COOLDOWN_SEC", 18.0)),
+            autonomous_follow_up_cooldown_sec=float(value("AUTONOMOUS_FOLLOW_UP_COOLDOWN_SEC", 7.0)),
+            autonomous_follow_up_window_sec=float(value("AUTONOMOUS_FOLLOW_UP_WINDOW_SEC", 35.0)),
+            autonomous_max_follow_ups=int(value("AUTONOMOUS_MAX_FOLLOW_UPS", 2)),
+            idle_timeout_sec=float(value("IDLE_TIMEOUT_SEC", 20.0)),
+            sustained_eye_contact_sec=float(value("SUSTAINED_EYE_CONTACT_SEC", 2.5)),
+            camera_index=int(value("CAMERA_INDEX", 0)),
+            vision_model=str(value("VISION_MODEL", "llava")),
+            vision_timeout_sec=int(value("VISION_TIMEOUT_SEC", 45)),
+            vision_max_sentences=int(value("VISION_MAX_SENTENCES", 2)),
+            event_evaluation_interval_sec=float(value("EVENT_EVALUATION_INTERVAL_SEC", 1.0)),
+            visual_change_threshold=float(value("VISUAL_CHANGE_THRESHOLD", 10.0)),
+            audio_change_rms_delta=float(value("AUDIO_CHANGE_RMS_DELTA", 0.05)),
+            audio_energy_speech_threshold=float(value("AUDIO_ENERGY_SPEECH_THRESHOLD", 0.025)),
+            audio_change_window_sec=float(value("AUDIO_CHANGE_WINDOW_SEC", 3.0)),
+            engagement_window=int(value("ENGAGEMENT_WINDOW", 20)),
+            low_engagement_threshold=float(value("LOW_ENGAGEMENT_THRESHOLD", 0.25)),
+            high_engagement_threshold=float(value("HIGH_ENGAGEMENT_THRESHOLD", 0.70)),
+            autonomous_speech_model=str(value("AUTONOMOUS_SPEECH_MODEL", "")),
+            autonomous_speech_timeout_sec=int(value("AUTONOMOUS_SPEECH_TIMEOUT_SEC", 30)),
         )
 
     @property

@@ -38,6 +38,7 @@ class OllamaService:
         model: str | None = None,
         timeout_seconds: int | None = None,
         options: dict[str, object] | None = None,
+        images: list[str] | None = None,
     ) -> OllamaResult:
         active_model = model or self.model
         active_timeout = timeout_seconds or self.timeout_seconds
@@ -50,6 +51,8 @@ class OllamaService:
             payload["system"] = system_prompt
         if options:
             payload["options"] = options
+        if images:
+            payload["images"] = images
 
         body = json.dumps(payload).encode("utf-8")
         req = request.Request(

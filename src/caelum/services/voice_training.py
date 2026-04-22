@@ -50,7 +50,9 @@ class VoiceTrainingService:
             f"goodbye {assistant_name}",
             primary_user_name,
             "Shy",
+            "Oryon",
             f"{primary_user_name} and Shy",
+            f"{primary_user_name} and Oryon",
         ]
 
     def record_samples(
